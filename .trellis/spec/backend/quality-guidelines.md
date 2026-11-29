@@ -3950,40 +3950,181 @@ case <-timer.C:
 
 - HTTP：`POST /api/v1/mcp`（兼容 `POST /api/mcp`），Streamable HTTP，Stateless + JSONResponse
 - stdio：`ddp mcp`（`RemoteDispatcher`，把工具调用转成对本机面板的 HTTP 请求）
-- 构建入口：`func BuildServer(dispatcher Dispatcher, allowMutations bool) *mcp.Server`
-- 配置键：`mcp_enabled`、`mcp_allow_mutations`（分组 `mcp` / 「MCP 服务」）
+- 构建入口：`func BuildServer(d Dispatcher, allowMutations, allowExec bool) *mcp.Server`（v4.0.4 起三档）
+- 配置键：`mcp_enabled`、`mcp_allow_mutations`、`mcp_allow_exec`（分组 `mcp` / 「MCP 服务」），都属于「安全开关」，见下一节。
+- 身份判定：`mcptools.ScopesAllowMCP(scopes string) bool`（HTTP 与 stdio 共用）；执行档标记：`mcptools.IsExecCall(ctx)`；
+  运行时变量名单：`mcptools.IsRuntimeEnvName(name string) bool`。
 
 ### 3. Contracts
 
-- **两级开关**：`mcp_enabled=false` → 403；`mcp_allow_mutations=false` → 只注册只读工具（v3.3.5 起 16 个，以 `server/mcptools/server.go` 的 `readToolNames` 为准），写类工具**不存在**（不是注册了再拒绝，避免 AI 反复试）。
-- 鉴权走 Open API 应用凭据（Basic `app_key:app_secret`）或登录 Bearer；**权限范围仍由应用的 scope 决定**，工具不得绕过接口层自己查库。
+- 🔴 **身份只认开放 API 应用（v4.0.4，取证事件 incident-20261129）**：`/api/v1/mcp`（含兼容 `/api/mcp`）只接受 Basic `app_key:app_secret`
+  或 `app:` 开头的应用令牌。网页 / APP 登录令牌、脚本令牌（含 notify-only）一律 403，不暴露工具列表。
+  起因：攻击者用正确密码登录后开了 MCP，拿**登录令牌**以管理员身份调 MCP，而 `api_call_logs` 只记应用令牌，这些调用一条都没留下。
+- 应用 scopes 里必须**整项**有 `mcp`；`*` **不算**（与 `appScopeAllowed` 口径刻意不同，不要复用它）。stdio `ddp mcp` 启动时与每次调用前（`mcpSwitchGuard`）都要重查应用存在、启用、含 `mcp`。
+- **三档开关**：`mcp_enabled=false` → 403；只开 MCP → 只读 16 个；再开 `mcp_allow_mutations` → +写入 20 个；再开 `mcp_allow_exec` → +执行 8 个
+  （`run_code` `run_script` `save_script` `rollback_script` `create_task` `update_task` `create_subscription` `update_subscription`，
+  任务命令与订阅 pre/hook 都是任意 shell）。名单以 `server/mcptools/server.go` 的 `readToolNames` / `writeToolNames` / `execToolNames` 为准；
+  没开的档**不注册**（不是注册了再拒绝）。执行档要求写入档也开着。
+- **应用身份调不到的工具不进工具集**：回放的路由只挂 `RequireAdmin`、没挂 `OpenAPIAccess` 的（`delete_backup`、`restore_backup`）v4.0.4 已删。新增工具前先确认它回放的路由对应用令牌可达。
+- **写入档不能碰影响运行时的变量**：创建、修改（`update_env` 只传 id 时先查原名，改名时新旧名都查）、导入、批量启用这些名字时，没开执行档一律拒绝：
+  整名 `NODE_OPTIONS` `NODE_PATH` `BASH_ENV` `ENV` `PATH` `SHELLOPTS` `PS4` `PROMPT_COMMAND` `PYTHONPATH` `PYTHONSTARTUP` `PYTHONHOME` `PYTHONINSPECT`
+  `PERL5OPT` `PERL5LIB` `PERLLIB` `RUBYOPT` `RUBYLIB` `JAVA_TOOL_OPTIONS` `_JAVA_OPTIONS` `JDK_JAVA_OPTIONS`，前缀 `LD_` `DYLD_` `BASH_FUNC_` `GIT_`（不区分大小写）。
+  原因：`NODE_OPTIONS=--import=data:...` 这类写法让「改环境变量」直接等于「执行代码」，不拦住三档就形同虚设。
+- 🔴 **MCP 输出里 env 的 value 一律遮蔽**（`MaskEnvValue` + `value_masked: true`，含写工具回显），不再按名字判断；`list_envs` 关键词不按值匹配；
+  `import_envs` 拒绝导回遮蔽值。按名字猜的规则在事件里只遮住 23 个变量名中的 6 个（`elmck`、`sfsyUrl` 都是明文）。网页端的 `envSecret.ts` 仍按名字判断显示，与 MCP 不再同口径。
 - 工具调用在进程内走 `engine.ServeHTTP` 派发到既有 handler，**不复制业务逻辑**：接口改了行为，工具自动跟上。
-- `list_envs` 必须与 Web 同口径遮蔽敏感值（`server/handler/envsecret.go` ↔ `web/src/utils/envSecret.ts`），否则「网页上打码、AI 一问就明文」。
-- 每次请求现读配置（不进 `reloadRuntimeConfigKeys`），关掉开关立即生效。
+- 每次请求现读配置（不进 `reloadRuntimeConfigKeys`），关掉开关立即生效；stdio 守卫每次调用前重读三个开关，执行类调用（`IsExecCall`）还要查 `mcp_allow_exec`。
 - 跨域：MCP 端点必须校验 Origin，外站 Origin 一律 403。
 
 ### 4. Validation & Error Matrix
 
 - `mcp_enabled=false` → 403，不暴露工具列表。
-- 凭据错误 / 缺失 → 401。
+- 凭据错误 / 缺失 / 应用禁用或不存在 → 401。
+- 登录令牌、脚本令牌 → 403「MCP 只接受开放 API 应用凭据（Basic app_key:app_secret 或应用令牌），不接受登录令牌」。
+- 应用不含 `mcp`（含只有 `*`）→ 403「该应用未授权 MCP：请在「开放 API」中为它勾选「MCP 接入」」。
 - 外站 Origin → 403。
-- 写开关关闭时调用写工具 → unknown tool（工具根本没注册）。
-- 应用缺少对应 scope → 工具返回错误，与直接调接口一致。
+- 未开的档调用对应工具 → unknown tool（工具根本没注册）；stdio 运行中关掉档位 → 明确错误。
+- 写入档改运行时变量 → 工具错误「环境变量 X 会影响脚本的运行方式，MCP 修改它需要开启「允许执行代码类工具」」。
+- 应用缺少对应模块 scope → 工具返回错误，与直接调接口一致。
 
 ### 5. Tests Required
 
-- 开关矩阵：关/只读/读写三档下的工具数（v3.3.5：403 / 16 / 46，即 `readToolNames` 16 个 + `writeToolNames` 30 个；数字随名单变，断言按名单逐个核对：
-  `TestReadOnlyServerListsExactlyTheReadTools`、`TestMutationServerAddsWriteToolsWithAnnotations`）与写工具可见性。
-  `web/src/views/api-docs/apiData.ts` 的 MCP 条目里写死了「共 N 个工具 / M 个查询类 / K 个写入类」与工具表，增删工具时手工同步（没有测试守着）。
-- 鉴权：Basic、Bearer、错误 secret、无凭据、外站 Origin。
-- `list_envs` 遮蔽与 Web 实现逐字对齐（同一组样例）。
-- `ddp mcp` stdio：initialize → tools/list → 一次真实工具调用。
+- 档位矩阵：关 / 只读 / 写入 / 执行四态下的工具清单，按三份名单逐个核对（`server_test.go` 的 `connectTestClientTiers`）。
+  `web/src/views/api-docs/apiData.ts` 与 `docs/mcp.md` 写死了工具数与工具表（v4.0.4：16 + 20 + 8 = 44），增删工具时手工同步（没有测试守着）。
+- 鉴权：Basic、应用 Bearer、登录 Bearer（403）、脚本令牌与 notify-only（403）、只有 `*` 的应用（403）、错误 secret、无凭据、外站 Origin。
+- 运行时变量名单覆盖 create / update（只传 id、改名）/ import / batch enable 四条路径（`runtime_env_guard_test.go`）。
+- 所有返回 env 的工具都遮蔽，普通变量名也遮蔽。
+- `ddp mcp` stdio：initialize → tools/list → 一次真实工具调用；应用去掉 mcp 后下一次调用报错。
 - 修改后至少运行：
 
 ```bash
 cd server
 go test ./mcptools ./handler -run "MCP|Mcp" -count=1
 go test ./...
+```
+
+---
+
+## 场景：安全开关、二次验证与系统命令行（v4.0.4，取证事件 incident-20261129）
+
+### 1. Scope / Trigger
+
+- 触发：修改 `server/handler/security_switches.go`、`handler/config.go` 的拦截、`handler/system_console.go` 的开关 / 审计、
+  `service/backup_runtime.go` 恢复 system_configs 的那段，或新增任何「开了就能执行代码 / 对外暴露能力」的开关时必须看本节。
+- 原因：事件里攻击者凭密码登录（没开 2FA）后，自己在设置页打开 MCP、在系统命令行以容器 root 跑了 35 条命令。2FA 只保护登录接口，
+  一个被盗的会话就能把这些能力全部打开。
+
+### 2. Signatures
+
+- `PUT /api/v1/system/security-switches`（`JWTAuth` + `RequireUserToken` + `RequireAdmin`，注册在 `ConsoleHandler.RegisterRoutes`，因为关命令行要停同一实例的运行表）
+- 安全开关四个键：`mcp_enabled`、`mcp_allow_mutations`、`mcp_allow_exec`、`console_enabled`（`model.ConsoleEnabledConfigKey`，默认 false）
+- `GET /system/console/meta` 响应多 `enabled`；审计 action `security_switch.update`
+
+### 3. Contracts
+
+- 请求 `{"mcp_enabled"?,"mcp_allow_mutations"?,"mcp_allow_exec"?,"console_enabled"?: bool,"password"?,"totp_code"?: string}`，省略不改；
+  成功 200 `{"message":"已保存","data":{四个键的最终状态}}`。
+- **只要有一项 false→true**：必须验当前用户密码；开了 2FA 还要 `totp_code`（`service.ValidateUserTOTP`，与登录共用防重放）。只关不开不验证。
+- 依赖：最终状态 mutations 要求 MCP 开、exec 要求 mutations 开。关父开关时子开关一并关；**开父开关而请求没提子开关时，子开关置 false**
+  （老版本关 MCP 不会顺带关写入，库里可能留着 `mcp_enabled=false, mcp_allow_mutations=true`，否则写入档会悄悄生效而审计 / 提醒只写了「MCP 服务」）。
+- 失败计数：同一用户 15 分钟内连续 5 次验证失败锁 15 分钟；整个验证过程用 `securitySwitchVerifyMu` 串行，否则并发请求会在第一次记账前全部越过锁定判断。
+- 有开启项时异步 `service.SendNotification`（只发「默认推送」渠道）：账号、时间、`ResolveClientIP`、开启了哪几项。
+- `console_enabled` true→false 立即停掉所有在跑的命令行进程。
+- 通用配置接口：`POST /configs`、`PUT /configs/batch` 带这四个键且值不变 → 忽略该项照常保存其它；值要变 → 整个请求 400、什么都不写；`DELETE /configs/:key` 一律 400。
+- 恢复备份保留这四个键的当前值（`shouldSkipRestoredSystemConfigKey`）。
+- 命令行：`console_enabled=false` 时 run 回 403；查看日志 / 停止 / 清除不受影响。安全审计记**完整命令**（`auditDetailMaxRunes` 8192），面板日志仍截断并注明「完整命令见安全审计」。
+
+### 4. Validation & Error Matrix（一律不回 401：网页拦截器会把 401 当登录失效）
+
+- 缺密码 → 400 `password_required`；密码错 → 400 `invalid_password`；缺验证码 → 400 `two_factor_required`；验证码错 → 400 `invalid_totp`
+- 依赖不满足 → 400 `invalid_switch_combo`（文案按情况二选一：「请先开启 MCP 服务」/「请先开启允许写入」，前端按 code 判断）
+- 第 6 次起 → 429 `too_many_attempts`；锁定期间关闭开关仍可用
+- 通用配置接口改安全开关 → 400 `security_switch_protected`；命令行未开 → 403 `console_disabled`
+
+### 5. Good / Base / Bad Cases
+
+- Good：管理员输密码 + 验证码打开命令行，默认渠道收到带 IP 的提醒，审计一条「开启了系统命令行」。
+- Base：只关不开，不弹验证框，直接生效。
+- Bad：被盗会话调 `PUT /configs/batch {"mcp_enabled":"true"}` 绕过验证——必须 400 且库里不变。
+
+### 6. Tests Required
+
+- `security_switches_test.go`：验证顺序、2FA 与防重放、依赖与级联（含「开父未提子」）、并发 12 次恰好 5 个 400 + 7 个 429、审计与最终状态。
+- 通用配置三个入口的拦截与「值不变忽略」；恢复备份保留开关（`backup_restore_security_switches_test.go`）。
+- 命令行：开关关闭时 run 403、meta.enabled、审计完整命令、关开关时停掉在跑进程（依赖 bash 的用例要 `-v` 确认没被跳过）。
+
+### 7. Wrong vs Correct
+
+#### Wrong
+
+```go
+// 先判断锁定，再在锁外跑 bcrypt，失败后才记账：一批并发请求全部越过锁定
+if locked(user) { return 429 }
+ok := bcrypt.CompareHashAndPassword(...)
+```
+
+#### Correct
+
+```go
+securitySwitchVerifyMu.Lock()         // 整个「判断锁定 → 验证 → 记账」串行，这个接口很少调用，串行没有代价
+defer securitySwitchVerifyMu.Unlock()
+```
+
+---
+
+## 场景：按账号拆分时的派生脚本令牌（v4.0.4，#187）
+
+### 1. Scope / Trigger
+
+- 触发：修改 `service/script_token_account_scope.go`、`script_runner.go` 的 conc / desi 分支、`handler/env.go` 的 `applyScriptAccountScope`，
+  或新增会返回环境变量值 / 按 id 改变量的接口时必须看本节。
+- 原因：`conc` 下进程环境里只有一个账号，但脚本带着 `DAIDAI_TOKEN` 调 `GET /envs` 重新读了全部账号，三个进程都跑了账号 1。
+
+### 2. Signatures
+
+- `service.IssueAccountScopedScriptToken(processEnv map[string]string, envName string, accountValues []string) (*ScriptTokenInfo, error)`
+- `service.LookupScriptTokenAccountScope(jti string) *ScriptTokenAccountScope`（变量名 + 允许的行 ID，内存表）
+- `handler.applyScriptAccountScope(c, query)`：条件 `(name <> ? OR id IN ?)`，允许列表为空时 `name <> ?`
+
+### 3. Contracts
+
+- 只从 `internal-script-notify`、非 notify-only、未过期的 access 令牌派生；用户名 / 角色照抄，有效期在签名前一刻按原令牌剩余时间重算（不能比原令牌晚）。
+  把进程环境里所有「值等于原令牌」的变量换成派生令牌。JWT 里不放 cookie 值。
+- conc 每个账号进程一枚、desi 一枚；`defer` 吊销（先拉黑再删登记，没有「有效却没范围」的空窗）；面板关停由 `revokeUnsettledScriptTokens` 兜底。
+- 允许的行在签发时查库算好：该变量名下已启用、整行值或按 `&` 拆分后含分到账号的行。行值不裁剪（一条拼多账号的整行原样）。
+- 套用范围的接口：`GET /envs`（在 keyword、分页计数之前）、`/envs/:id`、export、export-all、export-files，以及按 id 的写接口
+  （`PUT /:id`、`DELETE /:id`、enable / disable、move-top / cancel-top）——范围外的行一律当不存在（404）。`by-name` 与 batch 不变。
+- 签发失败只记日志，进程照旧用本次运行的令牌，任务不受影响。
+
+### 4. Validation & Error Matrix
+
+- 带范围令牌读 / 按 id 改范围外的行 → 404；其它变量名、网页登录、应用令牌、普通脚本令牌行为不变。
+- notify-only 运行令牌 → 不派生。
+
+### 5. Good / Base / Bad Cases
+
+- Good：6 条同名 `JD_COOKIE`、`conc JD_COOKIE 1-3`，三个进程 `GET /envs?keyword=JD_COOKIE` 各只看到自己那一行，分页总数为 1。
+- Base：一条 `a&b&c` 拆三个账号 → 每个进程看到的仍是那一整行（已知限制，`docs/script-api.md` 写明）。
+- Bad：在 Go 里拿结果切片过滤再返回——分页总数会错；要在 SQL 条件里过滤。
+
+### 6. Tests Required
+
+- `script_token_account_scope_test.go`：派生身份与有效期、换掉两个令牌变量、notify-only 不派生、关停兜底、conc / desi 端到端（3 个进程 3 枚不同令牌、结束即吊销）。
+- `env_account_scope_test.go`：`all=1`、keyword（OR 条件绕不过过滤）、分页总数、`/:id` 404、三种导出、按 id 写接口 404 且库不变、无范围令牌不受影响。
+
+### 7. Wrong vs Correct
+
+#### Wrong
+
+```go
+query.Count(&total).Offset(off).Limit(size).Find(&rows)
+rows = filterByScope(rows) // 查完再在 Go 里过滤：total 和分页都还是过滤前的
+```
+
+#### Correct
+
+```go
+query = applyScriptAccountScope(c, query) // 先在 SQL 条件里套范围，再拼 keyword、Count、分页
 ```
 
 ---
