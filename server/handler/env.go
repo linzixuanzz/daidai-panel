@@ -85,6 +85,24 @@ func applyEnvNameFilters(query *gorm.DB, names []string) *gorm.DB {
 	return query.Where("name IN ?", names)
 }
 
+// applyScriptAccountScope：#187 按账号拆分（conc / desi）时，账号进程拿的是派生脚本令牌，
+// 这里按它登记的拆分范围把该变量名下不是分给它的行藏掉，其它变量名不受影响。
+// 只读接口里凡是会返回变量值的都要套一层（List、Get、Export、ExportAll、ExportFiles）；
+// 按 id 改动单行的接口（Update、Delete、Enable、Disable、MoveToTop、CancelMoveToTop）也套一层，范围外的行与不存在同样回 404。
+// by-name 与各个 batch 接口不在此列。
+// 用 ID 过滤而不是读出来再剔：分页、总数和 /:id 的 404 都自然是对的。行的值不裁剪（一行拼了多个账号的整行原样返回）。
+func applyScriptAccountScope(c *gin.Context, query *gorm.DB) *gorm.DB {
+	scope := service.LookupScriptTokenAccountScope(c.GetString("jti"))
+	if scope == nil {
+		return query
+	}
+	// 该变量名下一个都没分到（例如账号来自 config.sh）时，这个名字下的行全部看不见
+	if len(scope.AllowedIDs) == 0 {
+		return query.Where("name <> ?", scope.EnvName)
+	}
+	return query.Where("(name <> ? OR id IN ?)", scope.EnvName, scope.AllowedIDs)
+}
+
 func applyEnvGroupFilters(query *gorm.DB, groups []string) *gorm.DB {
 	if len(groups) == 0 {
 		return query
@@ -249,7 +267,7 @@ func (h *EnvHandler) List(c *gin.Context) {
 		pageSize = 20
 	}
 
-	query := orderedEnvQuery()
+	query := applyScriptAccountScope(c, orderedEnvQuery())
 
 	if keyword != "" {
 		like := "%" + keyword + "%"
@@ -581,7 +599,9 @@ func (h *EnvHandler) Update(c *gin.Context) {
 	envID, _ := strconv.ParseUint(c.Param("id"), 10, 32)
 
 	var env model.EnvVar
-	if err := database.DB.First(&env, envID).Error; err != nil {
+	// #187：派生脚本令牌改不到范围外的行，与 GET /:id 同口径回 404（空 body 原样回显整行也就拿不到）；
+	// 没有拆分范围的令牌 applyScriptAccountScope 原样返回，行为不变。
+	if err := applyScriptAccountScope(c, database.DB.Model(&model.EnvVar{})).First(&env, envID).Error; err != nil {
 		response.NotFound(c, "环境变量不存在")
 		return
 	}
@@ -664,6 +684,16 @@ func (h *EnvHandler) Update(c *gin.Context) {
 
 func (h *EnvHandler) Delete(c *gin.Context) {
 	envID, _ := strconv.ParseUint(c.Param("id"), 10, 32)
+	// #187：带拆分范围的派生脚本令牌删不到范围外的行，与 GET /:id 同口径回 404。
+	// 不存在的 id 对它也回 404，否则「范围外回 404、不存在回 200」会暴露范围外的行存在。
+	// 没有拆分范围的令牌不走这段，照旧不管行在不在都回「删除成功」。
+	if service.LookupScriptTokenAccountScope(c.GetString("jti")) != nil {
+		var env model.EnvVar
+		if err := applyScriptAccountScope(c, database.DB.Model(&model.EnvVar{})).First(&env, envID).Error; err != nil {
+			response.NotFound(c, "环境变量不存在")
+			return
+		}
+	}
 	database.DB.Where("id = ?", envID).Delete(&model.EnvVar{})
 	response.Success(c, gin.H{"message": "删除成功"})
 }
@@ -677,7 +707,8 @@ func (h *EnvHandler) Get(c *gin.Context) {
 	}
 
 	var env model.EnvVar
-	if err := database.DB.First(&env, uint(envID)).Error; err != nil {
+	// #187：派生脚本令牌看不见的行与不存在同样回 404
+	if err := applyScriptAccountScope(c, database.DB.Model(&model.EnvVar{})).First(&env, uint(envID)).Error; err != nil {
 		response.NotFound(c, "环境变量不存在")
 		return
 	}
@@ -688,7 +719,8 @@ func (h *EnvHandler) Get(c *gin.Context) {
 func (h *EnvHandler) Enable(c *gin.Context) {
 	envID, _ := strconv.ParseUint(c.Param("id"), 10, 32)
 	var env model.EnvVar
-	if err := database.DB.First(&env, envID).Error; err != nil {
+	// #187：派生脚本令牌范围外的行当作不存在
+	if err := applyScriptAccountScope(c, database.DB.Model(&model.EnvVar{})).First(&env, envID).Error; err != nil {
 		response.NotFound(c, "环境变量不存在")
 		return
 	}
@@ -700,7 +732,8 @@ func (h *EnvHandler) Enable(c *gin.Context) {
 func (h *EnvHandler) Disable(c *gin.Context) {
 	envID, _ := strconv.ParseUint(c.Param("id"), 10, 32)
 	var env model.EnvVar
-	if err := database.DB.First(&env, envID).Error; err != nil {
+	// #187：派生脚本令牌范围外的行当作不存在
+	if err := applyScriptAccountScope(c, database.DB.Model(&model.EnvVar{})).First(&env, envID).Error; err != nil {
 		response.NotFound(c, "环境变量不存在")
 		return
 	}
@@ -950,7 +983,7 @@ func applyEnvExportIDs(query *gorm.DB, ids []uint) *gorm.DB {
 
 func (h *EnvHandler) Export(c *gin.Context) {
 	var envs []model.EnvVar
-	query := applyEnvExportIDs(orderedEnvQuery(), parseEnvExportIDs(c.Query("ids")))
+	query := applyEnvExportIDs(applyScriptAccountScope(c, orderedEnvQuery()), parseEnvExportIDs(c.Query("ids")))
 	query.Where("enabled = ?", true).Find(&envs)
 
 	data := make(map[string]string)
@@ -963,7 +996,7 @@ func (h *EnvHandler) Export(c *gin.Context) {
 
 func (h *EnvHandler) ExportAll(c *gin.Context) {
 	var envs []model.EnvVar
-	applyEnvExportIDs(orderedEnvQuery(), parseEnvExportIDs(c.Query("ids"))).Find(&envs)
+	applyEnvExportIDs(applyScriptAccountScope(c, orderedEnvQuery()), parseEnvExportIDs(c.Query("ids"))).Find(&envs)
 
 	data := make([]map[string]interface{}, len(envs))
 	for i, e := range envs {
@@ -995,7 +1028,7 @@ func (h *EnvHandler) ExportFiles(c *gin.Context) {
 		req.Format = "all"
 	}
 
-	query := applyEnvExportIDs(orderedEnvQuery(), req.IDs)
+	query := applyEnvExportIDs(applyScriptAccountScope(c, orderedEnvQuery()), req.IDs)
 	if len(req.IDs) == 0 && req.EnabledOnly != nil && *req.EnabledOnly {
 		query = query.Where("enabled = ?", true)
 	}
@@ -1252,7 +1285,8 @@ func (h *EnvHandler) Import(c *gin.Context) {
 func (h *EnvHandler) MoveToTop(c *gin.Context) {
 	id, _ := strconv.ParseUint(c.Param("id"), 10, 32)
 	var env model.EnvVar
-	if err := database.DB.First(&env, id).Error; err != nil {
+	// #187：派生脚本令牌范围外的行当作不存在
+	if err := applyScriptAccountScope(c, database.DB.Model(&model.EnvVar{})).First(&env, id).Error; err != nil {
 		response.NotFound(c, "环境变量不存在")
 		return
 	}
@@ -1277,7 +1311,8 @@ func (h *EnvHandler) MoveToTop(c *gin.Context) {
 func (h *EnvHandler) CancelMoveToTop(c *gin.Context) {
 	id, _ := strconv.ParseUint(c.Param("id"), 10, 32)
 	var env model.EnvVar
-	if err := database.DB.First(&env, id).Error; err != nil {
+	// #187：派生脚本令牌范围外的行当作不存在
+	if err := applyScriptAccountScope(c, database.DB.Model(&model.EnvVar{})).First(&env, id).Error; err != nil {
 		response.NotFound(c, "环境变量不存在")
 		return
 	}

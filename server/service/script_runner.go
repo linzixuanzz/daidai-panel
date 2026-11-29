@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -93,14 +94,29 @@ func RunCommandWithPlan(plan *CommandExecutionPlan, timeout int, envVars map[str
 		return nil, nil, err
 	}
 
+	// desi：上面 applyCommandEnvOverrides 已经按同样的参数解析成功过，这里再解析一次不会出错
+	var desiSelections []taskAccountSelection
+	if plan.Mode == commandModeDesi {
+		desiSelections, _ = resolveTaskAccountSelections(envVars, plan.EnvName, plan.AccountSpec)
+		// #187：脚本带着 DAIDAI_TOKEN 调 /envs 会把全部账号重新读回来，所以换成只看得到选中那几个账号的派生令牌，
+		// 进程结束（含启动失败、被停止、超时）就吊销。签不出来时照旧用本次运行的令牌，不因此跑不了任务。
+		desiValues := make([]string, 0, len(desiSelections))
+		for _, selection := range desiSelections {
+			desiValues = append(desiValues, selection.Value)
+		}
+		scopedToken, tokenErr := IssueAccountScopedScriptToken(resolvedEnv, plan.EnvName, desiValues)
+		if tokenErr != nil {
+			log.Printf("issue account-scoped script token for desi %s failed: %v", plan.EnvName, tokenErr)
+		}
+		defer revokeAccountScopedScriptToken(scopedToken)
+	}
+
 	// 放在 desi 收窄之后：desi 只把选中的账号写回变量，按这里的口径统计才是子进程真实要背的量。
 	if onOutput != nil {
 		// #187：desi 只把选中的账号交给脚本，脚本按自己收到的列表从 1 编号，用户会以为「跑的都是账号 1」，
-		// 这里打一行说明。上面 applyCommandEnvOverrides 已经按同样的参数解析成功过，这里再解析一次不会出错。
-		if plan.Mode == commandModeDesi {
-			if selections, selectErr := resolveTaskAccountSelections(envVars, plan.EnvName, plan.AccountSpec); selectErr == nil {
-				onOutput(taskAccountModeNotice(plan, len(splitTaskEnvValues(envVars[plan.EnvName])), selections) + "\n")
-			}
+		// 这里打一行说明。
+		if plan.Mode == commandModeDesi && len(desiSelections) > 0 {
+			onOutput(taskAccountModeNotice(plan, len(splitTaskEnvValues(envVars[plan.EnvName])), desiSelections) + "\n")
 		}
 		emitRuntimeEnvLimitWarnings(resolvedEnv, plan.Interpreter, func(line string) {
 			onOutput(line + "\n")
@@ -974,6 +990,14 @@ func runConcurrentCommand(plan *CommandExecutionPlan, timeout int, envVars map[s
 			defer waitGroup.Done()
 
 			selectionEnv := applyConcurrentAccountEnv(plan, envVars, selection)
+			// #187：每个账号进程单独一枚派生脚本令牌，脚本经面板接口读这个变量也只拿到分到的账号。
+			// defer 在 waitGroup.Done 之前执行：进程结束（含启动失败、被停止、超时）就吊销，RunCommandWithPlan 返回时已全部吊销。
+			// 签不出来时照旧用本次运行的令牌，不因此跑不了任务。
+			scopedToken, tokenErr := IssueAccountScopedScriptToken(selectionEnv, plan.EnvName, []string{selection.Value})
+			if tokenErr != nil {
+				log.Printf("issue account-scoped script token for conc %s#%d failed: %v", plan.EnvName, selection.Index, tokenErr)
+			}
+			defer revokeAccountScopedScriptToken(scopedToken)
 			prefixedOutput := func(line string) {
 				appendLine(fmt.Sprintf("[%s#%d] %s", plan.EnvName, selection.Index, line))
 			}

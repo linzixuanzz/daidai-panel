@@ -804,7 +804,9 @@ func (e *TaskExecutor) revokeUnsettledScriptTokens() int {
 	for _, token := range tokens {
 		RevokeScriptToken(token)
 	}
-	return len(tokens)
+	// #187：按账号拆分（conc / desi）时每个账号进程另有一枚派生令牌，平时进程一结束就吊销；
+	// 关停截止时还在跑的进程等不到那一句了，这里一并吊销。
+	return len(tokens) + revokeAllAccountScopedScriptTokens()
 }
 
 func (e *TaskExecutor) Wait(timeout time.Duration) bool {
