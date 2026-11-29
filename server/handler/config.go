@@ -2,6 +2,7 @@ package handler
 
 import (
 	"log"
+	"net/http"
 	"sort"
 	"strings"
 
@@ -181,6 +182,21 @@ func (h *ConfigHandler) Get(c *gin.Context) {
 	}})
 }
 
+// v4.0.4：四个安全开关（MCP 三项 + 系统命令行）只能经 PUT /system/security-switches 修改（开启要验证密码），
+// 通用配置接口拦着不让改。2026-11-29 事故里攻击者登录后就是在设置页一键打开了 mcp_enabled。
+const (
+	securitySwitchProtectedMessage = "MCP 与系统命令行的开关请在系统设置对应卡片里修改（需要验证密码）"
+	securitySwitchProtectedCode    = "security_switch_protected"
+)
+
+// securitySwitchUnchanged 判断通用配置接口带来的安全开关值是否与当前生效值相同。
+// 网页保存整组设置时会把没动过的开关原样带回来，相同就忽略这一项、照常保存其它项；
+// 值非法（规范化失败）按「要变」处理，同样拦下。
+func securitySwitchUnchanged(key, value string) bool {
+	normalized, err := model.NormalizeSystemConfigValue(key, value)
+	return err == nil && (normalized == "true") == model.GetRegisteredConfigBool(key)
+}
+
 func (h *ConfigHandler) Set(c *gin.Context) {
 	var req struct {
 		Key         string `json:"key" binding:"required"`
@@ -189,6 +205,15 @@ func (h *ConfigHandler) Set(c *gin.Context) {
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.BadRequest(c, "请求参数错误")
+		return
+	}
+	// 安全开关：值没变就当成功、什么都不写；要变就 400（见 securitySwitchProtectedMessage）。
+	if model.IsSecuritySwitchConfigKey(req.Key) {
+		if !securitySwitchUnchanged(req.Key, req.Value) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": securitySwitchProtectedMessage, "code": securitySwitchProtectedCode})
+			return
+		}
+		response.Success(c, gin.H{"message": "配置已更新"})
 		return
 	}
 
@@ -217,6 +242,18 @@ func (h *ConfigHandler) BatchSet(c *gin.Context) {
 		return
 	}
 
+	// 先过一遍安全开关：任何一项要变，整个请求 400、什么都不写；值相同的从本次保存里拿掉。
+	for key, value := range req.Configs {
+		if !model.IsSecuritySwitchConfigKey(key) {
+			continue
+		}
+		if !securitySwitchUnchanged(key, value) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": securitySwitchProtectedMessage, "code": securitySwitchProtectedCode})
+			return
+		}
+		delete(req.Configs, key)
+	}
+
 	keys := make([]string, 0, len(req.Configs))
 	for key := range req.Configs {
 		keys = append(keys, key)
@@ -240,6 +277,11 @@ func (h *ConfigHandler) BatchSet(c *gin.Context) {
 
 func (h *ConfigHandler) Delete(c *gin.Context) {
 	key := c.Param("key")
+	// 删掉安全开关等于把它恢复成默认值，同样只能走带验证的开关接口。
+	if model.IsSecuritySwitchConfigKey(key) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": securitySwitchProtectedMessage, "code": securitySwitchProtectedCode})
+		return
+	}
 	result := database.DB.Where("`key` = ?", key).Delete(&model.SystemConfig{})
 	if result.Error == nil && result.RowsAffected > 0 {
 		recordAudit(c, service.AuditConfigDelete, "删除配置项 "+key)

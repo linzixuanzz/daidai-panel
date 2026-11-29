@@ -11,6 +11,9 @@ export interface SettingsConfigForm {
   auto_install_deps: boolean
   // 系统命令行里单条命令的超时分钟数（服务端注册项 console_timeout_minutes，默认 30，区间 1-720）
   console_timeout_minutes: number
+  // v4.0.4：是否启用系统命令行（服务端注册项 console_enabled，默认关）。
+  // 它是「安全开关」，不随「任务运行」卡的保存按钮写回，只能经 PUT /system/security-switches 单独保存
+  console_enabled: boolean
   // 下面两项 v3.2.9 从兜底区挪进「任务运行」卡（服务端注册项同名）。
   // 标题、说明、取值范围由卡片读服务端 schema，这里只是表单状态
   dependency_install_timeout_minutes: number

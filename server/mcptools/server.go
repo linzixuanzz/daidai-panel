@@ -5,8 +5,10 @@
 //     HTTP 模式下 Dispatcher 在进程内回放请求（handler/mcp_dispatch.go），stdio 模式下
 //     它是连本机面板的 HTTP 客户端（RemoteDispatcher）。这样开放 API 的 scope 校验、限流与
 //     调用审计全部原样生效，MCP 没有多开任何一条绕过鉴权的路。
-//   - 只读 / 写入分层在注册阶段完成：写入与执行类工具只在 allowMutations 为真时注册。
+//   - 只读 / 写入 / 执行代码三档分层在注册阶段完成（v4.0.4）：写入类工具只在 allowMutations 为真时注册，
+//     执行代码类工具（任务命令、订阅钩子、脚本内容都是任意 shell）还要 allowExec 也为真。
 //     SDK 对没注册的工具一律回 unknown tool，所以 tools/list 看不到、tools/call 也调不到。
+//   - 身份只认开放 API 应用，且应用要显式勾选 mcp（见 ScopesAllowMCP）。
 //   - 包名刻意不叫 mcp，避免和官方 SDK 的 mcp 包撞名。
 package mcptools
 
@@ -47,8 +49,11 @@ const contentBudget = 48 * 1024
 // HTTP 无状态模式下每个请求都会新建一个 Server，共用一份 schema 缓存省掉重复反射。
 var schemaCache = mcp.NewSchemaCache()
 
-// readToolNames / writeToolNames 是两档工具的完整名单。
+// readToolNames / writeToolNames / execToolNames 是三档工具的完整名单。
 // 测试按它们逐个核对注册结果与注解，新增工具时必须同步，否则测试会红。
+//
+// v4.0.4 删掉了 delete_backup 与 restore_backup：两者回放的 DELETE /system/backup、POST /system/restore
+// 只挂了 RequireAdmin、没挂 OpenAPIAccess，MCP 只认应用身份之后它们永远报 403，留着只会让 AI 反复试。
 var (
 	readToolNames = []string{
 		"list_tasks", "get_task", "get_task_log", "list_logs", "get_log",
@@ -62,30 +67,65 @@ var (
 	writeToolNames = []string{
 		"run_task", "stop_task", "set_task_enabled", "batch_task_action",
 		"create_env", "update_env", "delete_env",
-		"save_script", "run_script", "pull_subscription",
+		"pull_subscription",
 		// #139 对齐开放 API
-		"create_task", "update_task",
-		"delete_script", "rename_script", "move_script", "copy_script", "batch_delete_scripts", "run_code", "rollback_script",
-		"create_subscription", "update_subscription", "delete_subscription", "set_subscription_enabled",
+		"delete_script", "rename_script", "move_script", "copy_script", "batch_delete_scripts",
+		"delete_subscription", "set_subscription_enabled",
 		"batch_env_action", "import_envs",
-		"send_notification", "create_backup", "delete_backup", "restore_backup",
+		"send_notification", "create_backup",
 		// #149 批量设置任务通知
 		"batch_set_task_notify",
 	}
+	// execToolNames 是执行代码档（v4.0.4）：这些工具能让面板跑任意代码——
+	// 脚本内容、任务命令、订阅的 pre_script / hook_script 都是任意 shell，订阅改仓库地址后还会把别人的脚本拉进来自动建任务。
+	execToolNames = []string{
+		"run_code", "run_script", "save_script", "rollback_script",
+		"create_task", "update_task",
+		"create_subscription", "update_subscription",
+	}
 )
 
-// BuildServer 构造一个 MCP Server：只读工具总是注册，写入 / 执行工具只在 allowMutations 时注册。
-func BuildServer(d Dispatcher, allowMutations bool) *mcp.Server {
+// ScopesAllowMCP 判断应用的 scopes（逗号分隔）里是否显式含 mcp 这一项。
+// 刻意不认「*」：「全部」是在有 MCP 之前就存在的口径，老应用升级后不能悄悄获得 MCP 能力。
+// HTTP 鉴权（handler/mcp_auth.go）与 ddp mcp（cmd/ddp/mcp.go）共用这一个判定。
+func ScopesAllowMCP(scopes string) bool {
+	for _, item := range strings.Split(scopes, ",") {
+		if strings.TrimSpace(item) == "mcp" {
+			return true
+		}
+	}
+	return false
+}
+
+// execCallKey 标记「这次接口调用来自执行代码档」：执行类工具的每次调用、以及写入档里改动了
+// 影响运行时的环境变量（见 IsRuntimeEnvName）的调用都会带上它。
+// stdio 模式的开关守卫（cmd/ddp 的 mcpSwitchGuard）据此在每次调用前重读 mcp_allow_exec。
+type execCallKey struct{}
+
+func withExecCall(ctx context.Context) context.Context {
+	return context.WithValue(ctx, execCallKey{}, true)
+}
+
+// IsExecCall 判断 ctx 是否来自执行代码档的工具调用。
+func IsExecCall(ctx context.Context) bool {
+	marked, _ := ctx.Value(execCallKey{}).(bool)
+	return marked
+}
+
+// BuildServer 构造一个 MCP Server：只读工具总是注册；写入工具只在 allowMutations 时注册；
+// 执行代码类工具要 allowMutations 与 allowExec 同时为真才注册（单开 allowExec 没有效果）。
+func BuildServer(d Dispatcher, allowMutations, allowExec bool) *mcp.Server {
+	allowExec = allowMutations && allowExec
 	server := mcp.NewServer(&mcp.Implementation{
 		Name:    "daidai-panel",
 		Title:   "呆呆面板",
 		Version: ServerVersion,
 	}, &mcp.ServerOptions{
-		Instructions: buildInstructions(allowMutations),
+		Instructions: buildInstructions(allowMutations, allowExec),
 		SchemaCache:  schemaCache,
 	})
 
-	tools := &toolset{d: d}
+	tools := &toolset{d: d, allowExec: allowExec}
 	tools.registerReadTools(server)
 	if allowMutations {
 		tools.registerWriteTools(server)
@@ -93,18 +133,25 @@ func BuildServer(d Dispatcher, allowMutations bool) *mcp.Server {
 	return server
 }
 
-func buildInstructions(allowMutations bool) string {
+func buildInstructions(allowMutations, allowExec bool) string {
 	base := "这是呆呆面板（定时任务、脚本、环境变量管理面板）的内置 MCP 服务。" +
-		"所有工具都经面板的开放接口执行，能访问哪些模块由当前凭据的权限决定，没有权限时工具会返回错误。" +
-		"环境变量里名称像凭据（TOKEN、COOKIE、PASSWORD、KEY 等）的值会被遮蔽。"
-	if allowMutations {
-		return base + "当前允许写入与执行类工具（运行任务、修改环境变量、保存与运行脚本等），执行前请先向用户确认；删除、覆盖、恢复备份这类操作不可撤销。"
+		"所有工具都经面板的开放接口执行，能访问哪些模块由当前应用的权限范围决定，没有权限时工具会返回错误。" +
+		"MCP 不返回环境变量明文：所有环境变量的值一律遮蔽（带 value_masked: true），需要明文请在面板网页端查看。"
+	switch {
+	case allowExec:
+		return base + "当前开放查询、写入与执行代码类工具（运行代码与脚本、保存脚本、新建与修改任务和订阅等），执行前请先向用户确认；删除、覆盖这类操作不可撤销。"
+	case allowMutations:
+		return base + "当前开放查询与写入类工具（运行与停止任务、修改环境变量、管理脚本文件、拉取订阅等），执行前请先向用户确认；删除、覆盖这类操作不可撤销。" +
+			"运行代码与脚本、保存脚本、新建与修改任务和订阅，以及修改 NODE_OPTIONS、PATH 这类影响脚本运行方式的环境变量，需要管理员在面板「系统设置 → MCP 服务」开启「允许执行代码类工具」。"
+	default:
+		return base + "当前只开放查询类工具；写入与执行代码类工具需要管理员在面板「系统设置 → MCP 服务」中开启。"
 	}
-	return base + "当前只开放查询类工具；写入与执行类工具需要管理员在面板「系统设置 → MCP 服务」中开启。"
 }
 
 type toolset struct {
 	d Dispatcher
+	// allowExec 为真时注册了执行代码档；写入档里改动影响运行时的环境变量也只在这时放行。
+	allowExec bool
 }
 
 // writeHints 是写入类工具的注解。注解只是给客户端的提示，真正的拦截在注册阶段（见 BuildServer）。
@@ -126,6 +173,14 @@ func addReadTool[In any](s *mcp.Server, name, title, description string, h func(
 			OpenWorldHint:  boolPtr(false),
 		},
 	}, adapt(h))
+}
+
+// addExecTool 注册执行代码档的工具：注解与写入工具相同，但每次调用的 ctx 都打上 execCallKey，
+// 让 stdio 模式的开关守卫在每次接口调用前重查 mcp_allow_exec。
+func addExecTool[In any](s *mcp.Server, name, title, description string, hints writeHints, h func(context.Context, In) (any, error)) {
+	addWriteTool(s, name, title, description, hints, func(ctx context.Context, in In) (any, error) {
+		return h(withExecCall(ctx), in)
+	})
 }
 
 func addWriteTool[In any](s *mcp.Server, name, title, description string, hints writeHints, h func(context.Context, In) (any, error)) {
@@ -206,7 +261,7 @@ func apiError(status int, payload []byte) error {
 	case http.StatusUnauthorized:
 		hint = "（凭据无效或已过期）"
 	case http.StatusForbidden:
-		hint = "（当前凭据无权执行此操作：应用令牌请在「开放 API」给应用勾选对应模块的权限范围，登录账号请检查角色）"
+		hint = "（当前应用无权执行此操作：请在「开放 API」给应用勾选对应模块的权限范围）"
 	case http.StatusTooManyRequests:
 		// v4.0.3 起面板的 429 文案自己就带了上限和「开放 API」的去处（APP #30），再追加一遍就重复了；
 		// 老面板只回「应用调用频率超限」，仍然补上这句提示。

@@ -28,6 +28,10 @@ import (
 func newConsoleTestEngine(t *testing.T) *gin.Engine {
 	t.Helper()
 
+	// v4.0.4 起命令行默认关闭；行为类用例直接写库打开总开关（开关本身的验证流程见 security_switches_test.go）。
+	if err := model.SetConfig(model.ConsoleEnabledConfigKey, "true"); err != nil {
+		t.Fatalf("enable console: %v", err)
+	}
 	engine := gin.New()
 	NewConsoleHandler().RegisterRoutes(engine.Group("/api/v1"))
 	return engine
@@ -448,7 +452,7 @@ func TestConsoleMetaExposesEnvironmentContract(t *testing.T) {
 
 	payload := decodeConsoleJSON(t, rec)
 	for _, key := range []string{
-		"available", "unavailable_reason", "shell", "work_dir",
+		"enabled", "available", "unavailable_reason", "shell", "work_dir",
 		"is_root", "package_manager", "distribution", "timeout_minutes",
 	} {
 		if _, exists := payload[key]; !exists {

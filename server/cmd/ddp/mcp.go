@@ -78,7 +78,7 @@ func parseMCPArgs(args []string, getenv func(string) string) (mcpOptions, error)
 // runMCP 以 stdio 方式运行 MCP 服务（issue #128），给 Claude Desktop 这类「拉起子进程」的客户端用。
 //
 // 工具经 HTTP 调本机正在运行的面板（mcptools.RemoteDispatcher），用开放 API 应用凭据鉴权；
-// 这个进程只读数据库里的两个开关，绝不直连数据库写 —— 否则会绕过 scope、审计，还会和面板进程争写锁。
+// 这个进程只读数据库里的三个开关与应用记录，绝不直连数据库写 —— 否则会绕过 scope、审计，还会和面板进程争写锁。
 func runMCP(rt *cliRuntime, args []string) error {
 	opts, err := parseMCPArgs(args, os.Getenv)
 	if err != nil {
@@ -109,21 +109,28 @@ func runMCP(rt *cliRuntime, args []string) error {
 	if opts.appKey == "" || opts.appSecret == "" {
 		return errors.New("缺少应用凭据：请先在面板「Open API」创建应用，再用 --app-key / --app-secret（或环境变量 DDP_MCP_APP_KEY / DDP_MCP_APP_SECRET）传入")
 	}
+	// 与 HTTP 模式同一口径（v4.0.4）：应用必须存在、已启用，且显式勾了「MCP 接入」（* 不算）。
+	// app_secret 对不对由面板换令牌时校验（RemoteDispatcher 第一次调用就会报错）。
+	if err := checkMCPApp(opts.appKey); err != nil {
+		return err
+	}
 
 	baseURL := opts.url
 	if baseURL == "" {
 		baseURL = rt.backendBaseURL()
 	}
 	allowMutations := model.GetRegisteredConfigBool(model.MCPAllowMutationsConfigKey)
+	allowExec := allowMutations && model.GetRegisteredConfigBool(model.MCPAllowExecConfigKey)
 
 	mcptools.ServerVersion = handler.Version
-	dispatcher := &mcpSwitchGuard{inner: mcptools.NewRemoteDispatcher(baseURL, opts.appKey, opts.appSecret, nil)}
-	server := mcptools.BuildServer(dispatcher, allowMutations)
+	dispatcher := &mcpSwitchGuard{inner: mcptools.NewRemoteDispatcher(baseURL, opts.appKey, opts.appSecret, nil), appKey: opts.appKey}
+	server := mcptools.BuildServer(dispatcher, allowMutations, allowExec)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	fmt.Fprintf(os.Stderr, "[ddp mcp] 已就绪（stdio）：面板 %s，写入与执行工具%s\n", baseURL, boolLabel(allowMutations, "已开启", "未开启"))
+	fmt.Fprintf(os.Stderr, "[ddp mcp] 已就绪（stdio）：面板 %s，写入工具%s，执行代码类工具%s\n", baseURL,
+		boolLabel(allowMutations, "已开启", "未开启"), boolLabel(allowExec, "已开启", "未开启"))
 	err = server.Run(ctx, &mcp.IOTransport{Reader: os.Stdin, Writer: nopWriteCloser{protocolOut}})
 	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, context.Canceled) {
 		// 客户端关掉 stdin（正常退出）或收到终止信号，都是正常结束。
@@ -132,21 +139,46 @@ func runMCP(rt *cliRuntime, args []string) error {
 	return err
 }
 
-// mcpSwitchGuard 让面板上的两个开关对已经在跑的 ddp mcp 也立即生效。
-// 工具清单在启动时按 mcp_allow_mutations 定下来，但每次调用前都重读数据库里的开关（只读）：
-// 管理员关掉 MCP 或关掉写入后，已连着的 AI 客户端再调就会拿到明确的错误，而不是继续写。
+// mcpSwitchGuard 让面板上的三个开关与应用授权对已经在跑的 ddp mcp 也立即生效。
+// 工具清单在启动时按 mcp_allow_mutations / mcp_allow_exec 定下来，但每次调用前都重读数据库（只读）：
+// 管理员关掉 MCP、关掉写入或执行档、禁用应用或去掉它的 mcp 权限后，已连着的 AI 客户端再调就会拿到明确的错误。
 type mcpSwitchGuard struct {
-	inner mcptools.Dispatcher
+	inner  mcptools.Dispatcher
+	appKey string
 }
 
 func (g *mcpSwitchGuard) Do(ctx context.Context, method, path string, query url.Values, body any) (int, []byte, error) {
 	if !model.GetRegisteredConfigBool(model.MCPEnabledConfigKey) {
 		return 0, nil, errors.New("MCP 服务已在面板关闭（系统设置 → MCP 服务）")
 	}
+	if err := checkMCPApp(g.appKey); err != nil {
+		return 0, nil, err
+	}
 	if method != http.MethodGet && !model.GetRegisteredConfigBool(model.MCPAllowMutationsConfigKey) {
-		return 0, nil, errors.New("写入与执行类工具已在面板关闭（系统设置 → MCP 服务）；重新启动 ddp mcp 可刷新工具列表")
+		return 0, nil, errors.New("写入类工具已在面板关闭（系统设置 → MCP 服务）；重新启动 ddp mcp 可刷新工具列表")
+	}
+	// 执行代码类工具的每次接口调用（含 run_script 轮询日志的 GET）都带着标记，这里按标记重查执行档。
+	// 两个开关都要开着：关了写入时执行档也一并失效（与 BuildServer 的口径一致）。
+	if mcptools.IsExecCall(ctx) && (!model.GetRegisteredConfigBool(model.MCPAllowMutationsConfigKey) || !model.GetRegisteredConfigBool(model.MCPAllowExecConfigKey)) {
+		return 0, nil, errors.New("执行代码类工具已在面板关闭（系统设置 → MCP 服务 → 允许执行代码类工具）；重新启动 ddp mcp 可刷新工具列表")
 	}
 	return g.inner.Do(ctx, method, path, query, body)
+}
+
+// checkMCPApp 按数据库里应用的当前状态判定它能不能用 MCP：存在、已启用、scopes 显式含 mcp。
+// 启动时与每次工具调用前（mcpSwitchGuard）各查一次。
+func checkMCPApp(appKey string) error {
+	var app model.OpenApp
+	if database.DB.Where("app_key = ?", strings.TrimSpace(appKey)).First(&app).Error != nil {
+		return errors.New("应用不存在：请确认 --app-key 是面板「开放 API」里某个应用的 app_key")
+	}
+	if !app.Enabled {
+		return errors.New("应用已被禁用（面板「开放 API」）")
+	}
+	if !mcptools.ScopesAllowMCP(app.Scopes) {
+		return errors.New("该应用未授权 MCP：请在「开放 API」中为它勾选「MCP 接入」")
+	}
+	return nil
 }
 
 func redirectDatabaseLoggerToStderr() {
@@ -180,8 +212,10 @@ func printMCPHelp(w io.Writer) {
   --app-secret  Open API 应用的 app_secret                            DDP_MCP_APP_SECRET
 
 说明:
-  1. 先在面板「系统设置 → MCP 服务」开启 MCP；写入与执行类工具还要再开「允许写入与执行工具」。
-  2. 能访问哪些模块由应用的权限范围决定。工具都经面板开放接口执行，所以面板必须在运行。
+  1. 先在面板「系统设置 → MCP 服务」开启 MCP；写入类工具还要再开「允许写入」，
+     运行代码与脚本、保存脚本、新建与修改任务和订阅还要再开「允许执行代码类工具」。
+  2. 应用必须在「开放 API」里单独勾选「MCP 接入」权限（「全部」不包含它）；能访问哪些模块由应用的其它权限范围决定。
+     工具都经面板开放接口执行，所以面板必须在运行。
   3. stdout 只输出 MCP 协议消息，提示与错误一律写到 stderr。
   4. Docker 部署：docker exec -i <容器名> ddp mcp --app-key <app_key> --app-secret <app_secret>
   5. 手机（Magisk 模块版）上客户端进不去容器，请改用 HTTP 方式：POST http://<面板地址>/api/v1/mcp

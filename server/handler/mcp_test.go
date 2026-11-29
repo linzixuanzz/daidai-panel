@@ -39,13 +39,23 @@ func newMCPTestEngine(t *testing.T) *gin.Engine {
 	return engine
 }
 
+// setMCPSwitches 直接写库设开关（v4.0.4 起通用配置接口改不了它们，开启要走带验证的 /system/security-switches）。
+// allowMutations=true 时执行代码档也一并打开，给需要全部工具的行为用例用；只开写入档用 setMCPTiers。
 func setMCPSwitches(t *testing.T, enabled, allowMutations bool) {
+	t.Helper()
+	setMCPTiers(t, enabled, allowMutations, allowMutations)
+}
+
+func setMCPTiers(t *testing.T, enabled, allowMutations, allowExec bool) {
 	t.Helper()
 	if err := model.SetConfig(model.MCPEnabledConfigKey, strconv.FormatBool(enabled)); err != nil {
 		t.Fatalf("set mcp_enabled: %v", err)
 	}
 	if err := model.SetConfig(model.MCPAllowMutationsConfigKey, strconv.FormatBool(allowMutations)); err != nil {
 		t.Fatalf("set mcp_allow_mutations: %v", err)
+	}
+	if err := model.SetConfig(model.MCPAllowExecConfigKey, strconv.FormatBool(allowExec)); err != nil {
+		t.Fatalf("set mcp_allow_exec: %v", err)
 	}
 }
 
@@ -136,7 +146,7 @@ func createMCPTestTask(t *testing.T, name string) *model.Task {
 func TestMCPEndpointIsForbiddenUntilEnabled(t *testing.T) {
 	testutil.SetupTestEnv(t)
 	engine := newMCPTestEngine(t)
-	app := testutil.MustCreateOpenApp(t, "mcp-off", "tasks")
+	app := testutil.MustCreateOpenApp(t, "mcp-off", "tasks,mcp")
 
 	rec := postMCPRaw(engine, http.MethodPost, "/api/v1/mcp", mcpToolsListBody, map[string]string{
 		"Authorization": mcpBasicAuth(app.AppKey, app.AppSecret),
@@ -154,9 +164,9 @@ func TestMCPEndpointRejectsMissingOrInvalidCredentials(t *testing.T) {
 	engine := newMCPTestEngine(t)
 	setMCPSwitches(t, true, true)
 
-	app := testutil.MustCreateOpenApp(t, "mcp-live", "tasks")
-	disabled := testutil.MustCreateOpenApp(t, "mcp-disabled", "tasks")
-	disabledToken := testutil.MustCreateAccessToken(t, "app:"+disabled.AppKey, "app:tasks")
+	app := testutil.MustCreateOpenApp(t, "mcp-live", "tasks,mcp")
+	disabled := testutil.MustCreateOpenApp(t, "mcp-disabled", "tasks,mcp")
+	disabledToken := testutil.MustCreateAccessToken(t, "app:"+disabled.AppKey, "app:tasks,mcp")
 	if err := database.DB.Model(disabled).Update("enabled", false).Error; err != nil {
 		t.Fatalf("disable app: %v", err)
 	}
@@ -193,7 +203,7 @@ func TestMCPBasicCredentialsServeReadOnlyToolsThroughOpenAPI(t *testing.T) {
 	testutil.SetupTestEnv(t)
 	engine := newMCPTestEngine(t)
 	setMCPSwitches(t, true, false)
-	app := testutil.MustCreateOpenApp(t, "mcp-reader", "tasks")
+	app := testutil.MustCreateOpenApp(t, "mcp-reader", "tasks,mcp")
 	task := createMCPTestTask(t, "mcp-demo-task")
 
 	session := connectMCPSession(t, engine, mcpBasicAuth(app.AppKey, app.AppSecret))
@@ -241,7 +251,7 @@ func TestMCPToolReportsMissingAppScope(t *testing.T) {
 	testutil.SetupTestEnv(t)
 	engine := newMCPTestEngine(t)
 	setMCPSwitches(t, true, false)
-	app := testutil.MustCreateOpenApp(t, "mcp-tasks-only", "tasks")
+	app := testutil.MustCreateOpenApp(t, "mcp-tasks-only", "tasks,mcp")
 
 	session := connectMCPSession(t, engine, mcpBasicAuth(app.AppKey, app.AppSecret))
 	result, text := mcpCallText(t, session, "list_envs", map[string]any{})
@@ -250,15 +260,15 @@ func TestMCPToolReportsMissingAppScope(t *testing.T) {
 	}
 }
 
-func TestMCPAllowMutationsExposesWriteToolsToAdminToken(t *testing.T) {
+// v4.0.4 起登录令牌不能连 MCP（见 TestMCPRejectsNonAppCredentials），这条改成用显式勾了 mcp 的应用。
+func TestMCPAllowMutationsExposesWriteToolsToMCPApp(t *testing.T) {
 	testutil.SetupTestEnv(t)
 	engine := newMCPTestEngine(t)
 	setMCPSwitches(t, true, true)
-	admin := testutil.MustCreateUser(t, "mcp-admin", "admin")
-	token := testutil.MustCreateAccessToken(t, admin.Username, admin.Role)
+	app := testutil.MustCreateOpenApp(t, "mcp-writer", "tasks,envs,scripts,subscriptions,mcp")
 	task := createMCPTestTask(t, "mcp-toggle-task")
 
-	session := connectMCPSession(t, engine, "Bearer "+token)
+	session := connectMCPSession(t, engine, mcpBasicAuth(app.AppKey, app.AppSecret))
 	names := mcpToolNames(t, session)
 	for _, name := range []string{"run_task", "stop_task", "set_task_enabled", "batch_task_action", "create_env", "update_env", "delete_env", "save_script", "run_script", "pull_subscription"} {
 		if !names[name] {
@@ -284,9 +294,8 @@ func TestMCPIssue139ToolsReachRealRoutes(t *testing.T) {
 	testutil.SetupTestEnv(t)
 	engine := newMCPTestEngine(t)
 	setMCPSwitches(t, true, true)
-	admin := testutil.MustCreateUser(t, "mcp-139-admin", "admin")
-	token := testutil.MustCreateAccessToken(t, admin.Username, admin.Role)
-	session := connectMCPSession(t, engine, "Bearer "+token)
+	app := testutil.MustCreateOpenApp(t, "mcp-139-app", "tasks,scripts,mcp")
+	session := connectMCPSession(t, engine, mcpBasicAuth(app.AppKey, app.AppSecret))
 
 	decode := func(text string) map[string]any {
 		t.Helper()
@@ -393,12 +402,12 @@ func TestMCPIssue139ToolsReachRealRoutes(t *testing.T) {
 	}
 }
 
-func TestMCPListEnvsMasksSensitiveValuesEndToEnd(t *testing.T) {
+// v4.0.4（R3）：所有变量的值一律遮蔽，关键词也不再按值匹配。
+func TestMCPListEnvsMasksAllValuesEndToEnd(t *testing.T) {
 	testutil.SetupTestEnv(t)
 	engine := newMCPTestEngine(t)
 	setMCPSwitches(t, true, false)
-	admin := testutil.MustCreateUser(t, "mcp-env-admin", "admin")
-	token := testutil.MustCreateAccessToken(t, admin.Username, admin.Role)
+	app := testutil.MustCreateOpenApp(t, "mcp-env-app", "envs,mcp")
 	for _, env := range []model.EnvVar{
 		{Name: "JD_COOKIE", Value: "pt_key=abcdef;pt_pin=zz;", Enabled: true},
 		{Name: "PLAIN_SETTING", Value: "hello-world-123", Enabled: true},
@@ -409,24 +418,32 @@ func TestMCPListEnvsMasksSensitiveValuesEndToEnd(t *testing.T) {
 		}
 	}
 
-	session := connectMCPSession(t, engine, "Bearer "+token)
+	session := connectMCPSession(t, engine, mcpBasicAuth(app.AppKey, app.AppSecret))
 	result, text := mcpCallText(t, session, "list_envs", map[string]any{})
 	if result.IsError {
 		t.Fatalf("list_envs 不应失败: %s", text)
 	}
-	if strings.Contains(text, "abcdef") || !strings.Contains(text, "pt_******zz;") || !strings.Contains(text, "hello-world-123") {
-		t.Fatalf("敏感变量应当遮蔽、普通变量照常显示，实际: %s", text)
+	if strings.Contains(text, "abcdef") || !strings.Contains(text, "pt_******zz;") || strings.Contains(text, "hello-world-123") ||
+		!strings.Contains(text, "hel******123") {
+		t.Fatalf("所有变量都应当遮蔽，实际: %s", text)
+	}
+	result, text = mcpCallText(t, session, "export_envs", map[string]any{})
+	if result.IsError || strings.Contains(text, "abcdef") || strings.Contains(text, "hello-world-123") {
+		t.Fatalf("export_envs 同样一律遮蔽，实际: %s", text)
 	}
 
-	// 关键词在 MCP 本地筛（经真实接口的 all=1 取全量）：敏感变量的值不参与匹配，total 也看不出来；
-	// 普通变量照常按值匹配、不区分大小写。
+	// 关键词在 MCP 本地筛（经真实接口的 all=1 取全量）：值不参与匹配，total 也看不出来；名称照常匹配。
 	result, text = mcpCallText(t, session, "list_envs", map[string]any{"keyword": "abcdef"})
 	if result.IsError || strings.Contains(text, "JD_COOKIE") || !strings.Contains(text, `"total":0`) {
 		t.Fatalf("按敏感变量的值搜索不能命中，也不能从 total 看出来，实际: %s", text)
 	}
 	result, text = mcpCallText(t, session, "list_envs", map[string]any{"keyword": "HELLO"})
-	if result.IsError || !strings.Contains(text, "hello-world-123") || !strings.Contains(text, `"total":1`) {
-		t.Fatalf("普通变量应当能按值（不区分大小写）搜到，实际: %s", text)
+	if result.IsError || !strings.Contains(text, `"total":0`) {
+		t.Fatalf("普通变量也不能再按值搜到，实际: %s", text)
+	}
+	result, text = mcpCallText(t, session, "list_envs", map[string]any{"keyword": "plain"})
+	if result.IsError || !strings.Contains(text, "PLAIN_SETTING") || !strings.Contains(text, `"total":1`) {
+		t.Fatalf("按名称（不区分大小写）应当能搜到，实际: %s", text)
 	}
 }
 
@@ -435,15 +452,23 @@ func TestMCPListEnvsMasksSensitiveValuesEndToEnd(t *testing.T) {
 func TestMCPSwitchesTakeEffectPerRequestWithAppBearerToken(t *testing.T) {
 	testutil.SetupTestEnv(t)
 	engine := newMCPTestEngine(t)
-	token := testutil.MustCreateAppToken(t, "mcp-bearer", "tasks")
+	token := testutil.MustCreateAppToken(t, "mcp-bearer", "tasks,mcp")
 	headers := map[string]string{"Authorization": "Bearer " + token}
 	listTools := func() *httptest.ResponseRecorder {
 		return postMCPRaw(engine, http.MethodPost, "/api/v1/mcp", mcpToolsListBody, headers)
 	}
 
 	setMCPSwitches(t, true, true)
-	if rec := listTools(); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"name":"run_task"`) {
-		t.Fatalf("开启写入时应用令牌应当能看到写工具，实际 %d body=%s", rec.Code, rec.Body.String())
+	if rec := listTools(); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"name":"run_task"`) ||
+		!strings.Contains(rec.Body.String(), `"name":"run_code"`) {
+		t.Fatalf("三档全开时应用令牌应当能看到写工具与执行类工具，实际 %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// v4.0.4：只开写入、不开执行档时，执行代码类工具不出现。
+	setMCPTiers(t, true, true, false)
+	if rec := listTools(); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"name":"run_task"`) ||
+		strings.Contains(rec.Body.String(), `"name":"run_code"`) || strings.Contains(rec.Body.String(), `"name":"create_task"`) {
+		t.Fatalf("关掉执行档后，下一个请求就不该再看到执行类工具，实际 %d body=%s", rec.Code, rec.Body.String())
 	}
 
 	setMCPSwitches(t, true, false)
@@ -462,7 +487,7 @@ func TestMCPRejectsCrossSiteOrigin(t *testing.T) {
 	testutil.SetupTestEnv(t)
 	engine := newMCPTestEngine(t)
 	setMCPSwitches(t, true, false)
-	app := testutil.MustCreateOpenApp(t, "mcp-origin", "tasks")
+	app := testutil.MustCreateOpenApp(t, "mcp-origin", "tasks,mcp")
 	auth := mcpBasicAuth(app.AppKey, app.AppSecret)
 
 	evil := postMCPRaw(engine, http.MethodPost, "/api/v1/mcp", mcpInitializeBody, map[string]string{
@@ -489,7 +514,7 @@ func TestMCPServesInitializeBehindReverseProxyHost(t *testing.T) {
 	testutil.SetupTestEnv(t)
 	engine := newMCPTestEngine(t)
 	setMCPSwitches(t, true, false)
-	app := testutil.MustCreateOpenApp(t, "mcp-proxy", "tasks")
+	app := testutil.MustCreateOpenApp(t, "mcp-proxy", "tasks,mcp")
 
 	server := httptest.NewServer(engine)
 	t.Cleanup(server.Close)
@@ -532,7 +557,7 @@ func TestMCPLegacyPrefixAndMethodNotAllowed(t *testing.T) {
 	testutil.SetupTestEnv(t)
 	engine := newMCPTestEngine(t)
 	setMCPSwitches(t, true, false)
-	app := testutil.MustCreateOpenApp(t, "mcp-legacy", "tasks")
+	app := testutil.MustCreateOpenApp(t, "mcp-legacy", "tasks,mcp")
 	headers := map[string]string{"Authorization": mcpBasicAuth(app.AppKey, app.AppSecret)}
 
 	if rec := postMCPRaw(engine, http.MethodPost, "/api/mcp", mcpInitializeBody, headers); rec.Code != http.StatusOK {
@@ -540,5 +565,90 @@ func TestMCPLegacyPrefixAndMethodNotAllowed(t *testing.T) {
 	}
 	if rec := postMCPRaw(engine, http.MethodGet, "/api/v1/mcp", "", headers); rec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("无状态模式下 GET 应当 405，实际 %d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+// v4.0.4（R1）：MCP 只认开放 API 应用凭据，且应用要显式勾选 mcp。
+// 2026-11-29 事故里攻击者就是拿网页登录令牌以管理员身份调的 MCP，调用审计里一条都没有。
+func TestMCPRejectsNonAppCredentials(t *testing.T) {
+	testutil.SetupTestEnv(t)
+	engine := newMCPTestEngine(t)
+	setMCPSwitches(t, true, true)
+
+	const loginMessage = "MCP 只接受开放 API 应用凭据（Basic app_key:app_secret 或应用令牌），不接受登录令牌"
+	const scopeMessage = "该应用未授权 MCP：请在「开放 API」中为它勾选「MCP 接入」"
+
+	admin := testutil.MustCreateUser(t, "mcp-login-admin", "admin")
+	loginToken := testutil.MustCreateAccessToken(t, admin.Username, admin.Role)
+	noScope := testutil.MustCreateOpenApp(t, "mcp-no-scope", "tasks,envs")
+	allScope := testutil.MustCreateOpenApp(t, "mcp-all-scope", "*")
+	noScopeToken := testutil.MustCreateAppToken(t, "mcp-no-scope-bearer", "tasks")
+	granted := testutil.MustCreateOpenApp(t, "mcp-granted", "tasks, mcp")
+
+	cases := []struct {
+		name          string
+		authorization string
+		message       string
+	}{
+		{"管理员登录令牌", "Bearer " + loginToken, loginMessage},
+		{"普通脚本令牌", "Bearer " + buildScriptTokenForTest(t, false), loginMessage},
+		{"Basic 应用没勾 mcp", mcpBasicAuth(noScope.AppKey, noScope.AppSecret), scopeMessage},
+		{"Basic 应用只勾了 *（全部不含 mcp）", mcpBasicAuth(allScope.AppKey, allScope.AppSecret), scopeMessage},
+		{"应用令牌没勾 mcp", "Bearer " + noScopeToken, scopeMessage},
+	}
+	for _, tc := range cases {
+		rec := postMCPRaw(engine, http.MethodPost, "/api/v1/mcp", mcpToolsListBody, map[string]string{"Authorization": tc.authorization})
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("%s: 应当 403，实际 %d body=%s", tc.name, rec.Code, rec.Body.String())
+			continue
+		}
+		var body map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &body)
+		if body["error"] != tc.message || strings.Contains(rec.Body.String(), "list_tasks") {
+			t.Errorf("%s: 文案应为 %q 且不透出工具，实际 %s", tc.name, tc.message, rec.Body.String())
+		}
+	}
+
+	headers := map[string]string{"Authorization": mcpBasicAuth(granted.AppKey, granted.AppSecret)}
+	if rec := postMCPRaw(engine, http.MethodPost, "/api/v1/mcp", mcpToolsListBody, headers); rec.Code != http.StatusOK ||
+		!strings.Contains(rec.Body.String(), `"name":"list_tasks"`) {
+		t.Fatalf("显式勾了 mcp 的应用应当能连上，实际 %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 去掉 mcp 后，下一个请求立即 403（按库里应用当前的 scopes 判定）。
+	if err := database.DB.Model(granted).Update("scopes", "tasks").Error; err != nil {
+		t.Fatalf("update scopes: %v", err)
+	}
+	if rec := postMCPRaw(engine, http.MethodPost, "/api/v1/mcp", mcpToolsListBody, headers); rec.Code != http.StatusForbidden {
+		t.Fatalf("去掉 mcp 后应当 403，实际 %d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+// v4.0.4（R2）：执行档经真实路由——只开写入时调执行类工具是 unknown tool，
+// 改影响运行时的环境变量被拦下且没落库；开了执行档就放行。
+func TestMCPExecTierGatesRuntimeEnvEndToEnd(t *testing.T) {
+	testutil.SetupTestEnv(t)
+	engine := newMCPTestEngine(t)
+	setMCPTiers(t, true, true, false)
+	app := testutil.MustCreateOpenApp(t, "mcp-exec-tier", "envs,scripts,mcp")
+
+	session := connectMCPSession(t, engine, mcpBasicAuth(app.AppKey, app.AppSecret))
+	if names := mcpToolNames(t, session); names["run_code"] || names["save_script"] || !names["create_env"] {
+		t.Fatalf("只开写入时不应有执行类工具，实际 %v", names)
+	}
+	result, text := mcpCallText(t, session, "create_env", map[string]any{"name": "NODE_OPTIONS", "value": "--require /tmp/x.js"})
+	if !result.IsError || !strings.Contains(text, "环境变量 NODE_OPTIONS 会影响脚本的运行方式，MCP 修改它需要开启「允许执行代码类工具」") {
+		t.Fatalf("写入档创建 NODE_OPTIONS 应当被拒，实际 %s", text)
+	}
+	var count int64
+	database.DB.Model(&model.EnvVar{}).Where("name = ?", "NODE_OPTIONS").Count(&count)
+	if count != 0 {
+		t.Fatalf("被拒的变量不应落库，实际 %d 条", count)
+	}
+
+	setMCPTiers(t, true, true, true)
+	session = connectMCPSession(t, engine, mcpBasicAuth(app.AppKey, app.AppSecret))
+	if result, text := mcpCallText(t, session, "create_env", map[string]any{"name": "NODE_OPTIONS", "value": "--max-old-space-size=512"}); result.IsError {
+		t.Fatalf("开了执行档应当放行: %s", text)
 	}
 }

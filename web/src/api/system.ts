@@ -234,6 +234,12 @@ export interface SystemConsoleMeta {
   distribution?: string
   /** 单条命令的超时分钟数，由系统配置 console_timeout_minutes 决定 */
   timeout_minutes?: number
+  /**
+   * v4.0.4：管理员是否在「系统设置 → 任务运行」打开了「启用系统命令行」（配置项 console_enabled，默认关）。
+   * false 时 POST /system/console/run 回 403 code=console_disabled；查看日志 / 停止 / 清除不受影响。
+   * 老服务端不下发这个字段，前端按「已开启」处理（老版本没有这道开关）
+   */
+  enabled?: boolean
 }
 
 /** 一次命令执行的输出快照。与脚本调试的轮询接口同形，外面还包一层 data */
@@ -317,6 +323,37 @@ export const configApi = {
   set: (data: { key: string; value: string; description?: string }) => request.post('/configs', data),
   batchSet: (configs: Record<string, string>) => request.put('/configs/batch', { configs }),
   delete: (key: string) => request.delete(`/configs/${key}`),
+}
+
+/**
+ * v4.0.4「安全开关」：MCP 服务 / 允许写入 / 允许执行代码类工具 / 系统命令行这四个键
+ * 不能再走通用配置接口（POST /configs、PUT /configs/batch 改它们会回 400 code=security_switch_protected），
+ * 只能用这个接口改。
+ *
+ * - 省略的字段不改；
+ * - 只要有一项从关变开，就必须带当前登录密码，账号开了两步验证还要带 totp_code；只关不开时不用验证；
+ * - 关父开关时服务端会把子开关一并关掉（关 MCP = 三项全关；关写入 = 执行也关），以响应里的 data 为准。
+ *
+ * 错误一律不用 401（请求拦截器会把 401 当登录失效），而是 400 / 429 + code：
+ * password_required / invalid_password / two_factor_required / invalid_totp / invalid_switch_combo / too_many_attempts
+ */
+export interface SecuritySwitchState {
+  mcp_enabled: boolean
+  mcp_allow_mutations: boolean
+  mcp_allow_exec: boolean
+  console_enabled: boolean
+}
+
+export type SecuritySwitchKey = keyof SecuritySwitchState
+
+export interface SecuritySwitchUpdate extends Partial<SecuritySwitchState> {
+  password?: string
+  totp_code?: string
+}
+
+export const securitySwitchApi = {
+  update: (data: SecuritySwitchUpdate) =>
+    request.put('/system/security-switches', data) as Promise<{ message: string; data: SecuritySwitchState }>,
 }
 
 export const platformTokenApi = {

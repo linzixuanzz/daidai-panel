@@ -63,11 +63,18 @@ func (f *fakeDispatcher) recorded() []recordedCall {
 	return append([]recordedCall(nil), f.calls...)
 }
 
+// connectTestClient 的 allowMutations=true 表示三档全开（写入 + 执行代码），给各工具的行为测试用；
+// 需要「只开写入、不开执行档」时用 connectTestClientTiers。
 func connectTestClient(t *testing.T, d Dispatcher, allowMutations bool) *mcp.ClientSession {
+	t.Helper()
+	return connectTestClientTiers(t, d, allowMutations, allowMutations)
+}
+
+func connectTestClientTiers(t *testing.T, d Dispatcher, allowMutations, allowExec bool) *mcp.ClientSession {
 	t.Helper()
 	ctx := context.Background()
 	serverTransport, clientTransport := mcp.NewInMemoryTransports()
-	serverSession, err := BuildServer(d, allowMutations).Connect(ctx, serverTransport, nil)
+	serverSession, err := BuildServer(d, allowMutations, allowExec).Connect(ctx, serverTransport, nil)
 	if err != nil {
 		t.Fatalf("server connect: %v", err)
 	}
@@ -168,14 +175,20 @@ func TestReadOnlyServerListsExactlyTheReadTools(t *testing.T) {
 	}
 }
 
+// v4.0.4：三档全开时 = 只读 + 写入 + 执行代码；delete_backup / restore_backup 应用身份调不到，已从工具集删除。
 func TestMutationServerAddsWriteToolsWithAnnotations(t *testing.T) {
 	session := connectTestClient(t, &fakeDispatcher{}, true)
 	tools := listedTools(t, session)
 
-	if got, want := sortedNames(tools), sortedCopy(readToolNames, writeToolNames); !reflect.DeepEqual(got, want) {
-		t.Fatalf("开启写入后工具清单不对\n  实际: %v\n  期望: %v", got, want)
+	if got, want := sortedNames(tools), sortedCopy(readToolNames, writeToolNames, execToolNames); !reflect.DeepEqual(got, want) {
+		t.Fatalf("三档全开后工具清单不对\n  实际: %v\n  期望: %v", got, want)
 	}
-	for _, name := range writeToolNames {
+	for _, name := range []string{"delete_backup", "restore_backup"} {
+		if _, ok := tools[name]; ok {
+			t.Errorf("%s 只能由管理员账号本人调用，MCP 只认应用身份后不应再注册", name)
+		}
+	}
+	for _, name := range sortedCopy(writeToolNames, execToolNames) {
 		annotations := tools[name].Annotations
 		if annotations == nil || annotations.ReadOnlyHint {
 			t.Errorf("写入工具 %s 不能标注 readOnlyHint", name)
@@ -190,7 +203,7 @@ func TestMutationServerAddsWriteToolsWithAnnotations(t *testing.T) {
 		// #139：删除、覆盖、恢复、批量删除类
 		"update_task", "delete_script", "rename_script", "move_script", "copy_script", "batch_delete_scripts",
 		"run_code", "rollback_script", "update_subscription", "delete_subscription", "batch_env_action",
-		"import_envs", "create_backup", "delete_backup", "restore_backup",
+		"import_envs", "create_backup",
 		// #149：覆盖已有的通知开关设置
 		"batch_set_task_notify",
 	} {
@@ -205,11 +218,70 @@ func TestMutationServerAddsWriteToolsWithAnnotations(t *testing.T) {
 	}
 }
 
+// v4.0.4 三档：只开写入时没有执行代码类工具；单开执行档（没开写入）等于只读。
+func TestWriteTierExcludesExecTools(t *testing.T) {
+	fake := &fakeDispatcher{respond: okResponder(map[string]any{"message": "ok"})}
+	session := connectTestClientTiers(t, fake, true, false)
+	tools := listedTools(t, session)
+	if got, want := sortedNames(tools), sortedCopy(readToolNames, writeToolNames); !reflect.DeepEqual(got, want) {
+		t.Fatalf("只开写入时工具清单应当是只读 + 写入\n  实际: %v\n  期望: %v", got, want)
+	}
+	for _, name := range execToolNames {
+		result, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: name, Arguments: map[string]any{"id": 1, "path": "a.js", "code": "id"}})
+		if err == nil && (result == nil || !result.IsError) {
+			t.Errorf("没开执行档时直接调用 %s 必须失败", name)
+		}
+	}
+	if calls := fake.recorded(); len(calls) != 0 {
+		t.Fatalf("执行类工具被拦截前不应触达面板接口，实际调用了 %d 次: %+v", len(calls), calls)
+	}
+
+	execOnly := listedTools(t, connectTestClientTiers(t, &fakeDispatcher{}, false, true))
+	if got, want := sortedNames(execOnly), sortedCopy(readToolNames); !reflect.DeepEqual(got, want) {
+		t.Fatalf("没开写入时单开执行档不应有任何效果\n  实际: %v\n  期望: %v", got, want)
+	}
+}
+
+// 执行档工具的每次接口调用都带执行档标记（stdio 守卫靠它重查 mcp_allow_exec），写入档工具不带。
+func TestExecToolCallsCarryExecMarker(t *testing.T) {
+	var marks []bool
+	fake := &fakeDispatcher{respond: okResponder(map[string]any{"message": "ok", "data": map[string]any{"id": 1, "name": "PLAIN"}})}
+	session := connectTestClient(t, &markRecorder{inner: fake, marks: &marks}, true)
+
+	callTool(t, session, "save_script", map[string]any{"path": "a.js", "content": "1"})
+	callTool(t, session, "run_task", map[string]any{"id": 1})
+	if len(marks) != 2 || !marks[0] || marks[1] {
+		t.Fatalf("save_script 应带执行档标记、run_task 不应带，实际 %v", marks)
+	}
+}
+
+type markRecorder struct {
+	inner Dispatcher
+	marks *[]bool
+}
+
+func (m *markRecorder) Do(ctx context.Context, method, path string, query url.Values, body any) (int, []byte, error) {
+	*m.marks = append(*m.marks, IsExecCall(ctx))
+	return m.inner.Do(ctx, method, path, query, body)
+}
+
+// mcp scope 必须整项显式勾选，* 不算（v4.0.4）。
+func TestScopesAllowMCPRequiresExplicitItem(t *testing.T) {
+	for scopes, want := range map[string]bool{
+		"mcp": true, "envs, mcp": true, " mcp ,tasks": true,
+		"*": false, "": false, "mcps": false, "envs,tasks": false, "mcp:read": false, "MCP": false,
+	} {
+		if got := ScopesAllowMCP(scopes); got != want {
+			t.Errorf("ScopesAllowMCP(%q) = %v，期望 %v", scopes, got, want)
+		}
+	}
+}
+
 func TestWriteToolsCannotBeCalledWhenMutationsDisabled(t *testing.T) {
 	fake := &fakeDispatcher{respond: okResponder(map[string]any{"message": "ok"})}
 	session := connectTestClient(t, fake, false)
 
-	for _, name := range writeToolNames {
+	for _, name := range sortedCopy(writeToolNames, execToolNames) {
 		result, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: name, Arguments: map[string]any{"id": 1}})
 		if err == nil && (result == nil || !result.IsError) {
 			t.Errorf("关闭写入时直接调用 %s 必须失败", name)
@@ -413,14 +485,17 @@ func TestListTaskLabelsDecodesBareArray(t *testing.T) {
 
 // ---- 环境变量 ----------------------------------------------------------------
 
-func TestListEnvsMasksSensitiveValues(t *testing.T) {
+// v4.0.4（R3）：MCP 输出里的环境变量值一律遮蔽，不再按名字判断。
+// 2026-11-29 事故里 elmck、sfsyUrl 这类名字不像凭据，旧规则把明文交给了攻击者。
+func TestListEnvsMasksAllValues(t *testing.T) {
 	fake := &fakeDispatcher{respond: okResponder(map[string]any{
 		"data": []any{
 			map[string]any{"id": 1, "name": "JD_COOKIE", "value": "pt_key=abcdef;pt_pin=zz;", "enabled": true},
 			map[string]any{"id": 2, "name": "BARK_KEY", "value": "short", "enabled": true},
 			map[string]any{"id": 3, "name": "SEARCH_KEYWORD", "value": "京东 超市", "enabled": true},
+			map[string]any{"id": 4, "name": "elmck", "value": "SID=elm-secret-value", "enabled": true},
 		},
-		"total": 3,
+		"total": 4,
 	})}
 	session := connectTestClient(t, fake, false)
 
@@ -428,17 +503,24 @@ func TestListEnvsMasksSensitiveValues(t *testing.T) {
 	if result.IsError {
 		t.Fatalf("list_envs 不应失败: %s", text)
 	}
-	if strings.Contains(text, "abcdef") {
-		t.Fatalf("敏感变量的明文不应出现在输出里: %s", text)
+	for _, secret := range []string{"abcdef", "京东 超市", "elm-secret"} {
+		if strings.Contains(text, secret) {
+			t.Fatalf("任何变量的明文都不应出现在输出里（%s）: %s", secret, text)
+		}
 	}
-	items := decodeObject(t, text)["items"].([]any)
+	out := decodeObject(t, text)
+	if out["value_note"] != envMaskedHint {
+		t.Errorf("输出应当带遮蔽说明，实际 %v", out["value_note"])
+	}
+	items := out["items"].([]any)
 	want := []struct {
 		value  string
 		masked bool
 	}{
 		{"pt_******zz;", true},
 		{"********", true},
-		{"京东 超市", false},
+		{"********", true},
+		{"SID******lue", true},
 	}
 	for i, expect := range want {
 		item := items[i].(map[string]any)
@@ -451,7 +533,8 @@ func TestListEnvsMasksSensitiveValues(t *testing.T) {
 	}
 }
 
-// 关键词搜索不能变成探测凭据的工具：敏感变量的值里含不含关键词，工具输出必须逐字节相同。
+// 关键词搜索不能变成探测凭据的工具：变量的值里含不含关键词，工具输出必须逐字节相同。
+// v4.0.4 起所有值都遮蔽，普通变量也不再按值匹配（PLAIN 的值含 ABC 也不命中）。
 // 否则 AI 拿 pt_key=a、pt_key=ab……一段段试，就能从「有没有这行 / total 是几 / 隐藏了几条」里拼出凭据。
 func TestListEnvsKeywordSearchDoesNotRevealSensitiveValues(t *testing.T) {
 	run := func(cookieValue string) (string, []recordedCall) {
@@ -485,15 +568,12 @@ func TestListEnvsKeywordSearchDoesNotRevealSensitiveValues(t *testing.T) {
 
 	out := decodeObject(t, withHit)
 	items, _ := out["items"].([]any)
-	if len(items) != 2 || out["total"] != float64(2) {
-		t.Fatalf("应当只命中按备注匹配的敏感变量与按值匹配的普通变量，实际 total=%v items=%v", out["total"], items)
+	if len(items) != 1 || out["total"] != float64(1) {
+		t.Fatalf("应当只命中按备注匹配的那一条，按值不再匹配，实际 total=%v items=%v", out["total"], items)
 	}
-	first, second := items[0].(map[string]any), items[1].(map[string]any)
+	first := items[0].(map[string]any)
 	if first["name"] != "API_TOKEN" || first["value"] != "tok******890" {
-		t.Errorf("按备注命中的敏感变量应当保留并遮蔽: %v", first)
-	}
-	if second["name"] != "PLAIN" || second["value"] != "xxABCxx" {
-		t.Errorf("普通变量按值命中（不区分大小写）应当照常返回: %v", second)
+		t.Errorf("按备注命中的变量应当保留并遮蔽: %v", first)
 	}
 	if _, leaked := out["hidden"]; leaked {
 		t.Errorf("不能报告「因值命中而隐藏」的条数，那本身就是探测信号: %v", out)
@@ -545,7 +625,12 @@ func TestUpdateEnvSendsOnlyProvidedFieldsAndMasksResult(t *testing.T) {
 	if result.IsError {
 		t.Fatalf("update_env 不应失败: %s", text)
 	}
-	call := fake.recorded()[0]
+	// v4.0.4：先 GET 查出原名称（判断是不是影响运行时的变量），再 PUT。
+	calls := fake.recorded()
+	if len(calls) != 2 || calls[0].method != http.MethodGet || calls[0].path != "/envs/3" {
+		t.Fatalf("应当先 GET /envs/3 查原名称，实际 %+v", calls)
+	}
+	call := calls[1]
 	if call.method != http.MethodPut || call.path != "/envs/3" {
 		t.Fatalf("应当调用 PUT /envs/3，实际 %s %s", call.method, call.path)
 	}

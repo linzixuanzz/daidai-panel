@@ -295,6 +295,7 @@ func TestNotifyOnlyScriptTokenOnlyReachesNotificationSend(t *testing.T) {
 }
 
 // #168：MCP 的 Bearer 鉴权直接拒绝 notify-only 令牌（连工具清单都列不出来）。
+// v4.0.4 起 MCP 只认应用身份，notify-only 与普通脚本令牌、登录令牌一样回同一句「不接受登录令牌」。
 func TestMCPRejectsNotifyOnlyScriptToken(t *testing.T) {
 	testutil.SetupTestEnv(t)
 
@@ -306,7 +307,7 @@ func TestMCPRejectsNotifyOnlyScriptToken(t *testing.T) {
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("MCP 应拒绝 notify-only 令牌（403），实际 %d: %s", rec.Code, rec.Body.String())
 	}
-	if errText, _ := decodeJSONMap(t, rec)["error"].(string); errText != middleware.NotifyOnlyTokenForbiddenMessage {
+	if errText, _ := decodeJSONMap(t, rec)["error"].(string); errText != "MCP 只接受开放 API 应用凭据（Basic app_key:app_secret 或应用令牌），不接受登录令牌" {
 		t.Fatalf("MCP 拒绝文案不对：%q", errText)
 	}
 }

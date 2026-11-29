@@ -13,7 +13,7 @@ import (
 )
 
 // registerWriteTools 只在 mcp_allow_mutations 开启时调用（见 BuildServer）。
-// 这些工具能改数据、跑代码：run_script / save_script 依赖 scripts 权限，而 scripts 权限本身就等于任意代码执行。
+// 各领域的执行代码类工具（run_script / save_script 等）也在这些函数里注册，但只在 t.allowExec 时才注册。
 func (t *toolset) registerWriteTools(s *mcp.Server) {
 	addWriteTool(s, "run_task", "运行任务",
 		"立即运行一个定时任务（与面板上点「运行」相同，禁用的任务也可以手动运行）。任务在后台执行，结果用 get_task_log 查看。",
@@ -36,12 +36,6 @@ func (t *toolset) registerWriteTools(s *mcp.Server) {
 	addWriteTool(s, "delete_env", "删除环境变量",
 		"按 ID 删除一条环境变量，不可恢复。",
 		writeHints{destructive: true, idempotent: true}, t.deleteEnv)
-	addWriteTool(s, "save_script", "保存脚本",
-		"写入脚本文件：不存在则新建，存在则整体覆盖（面板会保留历史版本，可在网页端回滚）。",
-		writeHints{destructive: true, idempotent: true}, t.saveScript)
-	addWriteTool(s, "run_script", "运行脚本",
-		"调试运行一个脚本并等待输出（最多约 50 秒）；到时仍在运行会返回 run_id，用同一个 run_id 再调用可继续取输出，加 stop: true 可停止。run_code 返回的 run_id 也可以在这里续取或停止。",
-		writeHints{destructive: true, openWorld: true}, t.runScript)
 	addWriteTool(s, "pull_subscription", "拉取订阅",
 		"立即拉取一个订阅（按订阅设置同步脚本、增删任务）。拉取在后台进行，结果用 list_subscriptions 查看。",
 		writeHints{destructive: true, openWorld: true}, t.pullSubscription)
@@ -52,6 +46,17 @@ func (t *toolset) registerWriteTools(s *mcp.Server) {
 	t.registerSubscriptionWriteTools(s)
 	t.registerEnvBatchWriteTools(s)
 	t.registerNotifyBackupWriteTools(s)
+
+	// 执行代码档（v4.0.4）：只有 mcp_allow_mutations 与 mcp_allow_exec 同时开启才注册。
+	if !t.allowExec {
+		return
+	}
+	addExecTool(s, "save_script", "保存脚本",
+		"写入脚本文件：不存在则新建，存在则整体覆盖（面板会保留历史版本，可在网页端回滚）。",
+		writeHints{destructive: true, idempotent: true}, t.saveScript)
+	addExecTool(s, "run_script", "运行脚本",
+		"调试运行一个脚本并等待输出（最多约 50 秒）；到时仍在运行会返回 run_id，用同一个 run_id 再调用可继续取输出，加 stop: true 可停止。run_code 返回的 run_id 也可以在这里续取或停止。",
+		writeHints{destructive: true, openWorld: true}, t.runScript)
 }
 
 // ---- 任务 ------------------------------------------------------------------
@@ -149,10 +154,30 @@ type envIDInput struct {
 	ID int64 `json:"id" jsonschema:"环境变量 ID，可从 list_envs 获得"`
 }
 
+// guardRuntimeEnvNames 是写入档里改环境变量的闸（v4.0.4）：names 里只要有影响脚本运行方式的变量
+// （IsRuntimeEnvName），没开执行档就直接拒绝；开了就给 ctx 打上执行档标记，
+// stdio 模式的开关守卫会在每次接口调用前再确认执行档仍开着。
+func (t *toolset) guardRuntimeEnvNames(ctx context.Context, names ...string) (context.Context, error) {
+	for _, name := range names {
+		if !IsRuntimeEnvName(name) {
+			continue
+		}
+		if !t.allowExec {
+			return ctx, fmt.Errorf("环境变量 %s 会影响脚本的运行方式，MCP 修改它需要开启「允许执行代码类工具」", strings.TrimSpace(name))
+		}
+		ctx = withExecCall(ctx)
+	}
+	return ctx, nil
+}
+
 func (t *toolset) createEnv(ctx context.Context, in createEnvInput) (any, error) {
 	name := strings.TrimSpace(in.Name)
 	if name == "" {
 		return nil, errors.New("name 不能为空")
+	}
+	ctx, err := t.guardRuntimeEnvNames(ctx, name)
+	if err != nil {
+		return nil, err
 	}
 	body := map[string]any{"name": name, "value": in.Value}
 	if remarks := strings.TrimSpace(in.Remarks); remarks != "" {
@@ -202,6 +227,20 @@ func (t *toolset) updateEnv(ctx context.Context, in updateEnvInput) (any, error)
 	}
 	if len(body) == 0 {
 		return nil, errors.New("没有要修改的字段：name、value、remarks、group、enabled 至少传一个")
+	}
+	// 只传 id 时也要知道改的是哪个变量：先查出原名称；改名时原名称与新名称都要过闸
+	// （把 NODE_OPTIONS 改成别的名字、或把别的变量改名成 NODE_OPTIONS，都在动运行时变量）。
+	existing, err := t.call(ctx, http.MethodGet, fmt.Sprintf("/envs/%d", in.ID), nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	names := []string{stringValue(objectOf(existing)["name"])}
+	if in.Name != nil {
+		names = append(names, *in.Name)
+	}
+	ctx, err = t.guardRuntimeEnvNames(ctx, names...)
+	if err != nil {
+		return nil, err
 	}
 	result, err := t.call(ctx, http.MethodPut, fmt.Sprintf("/envs/%d", in.ID), nil, body)
 	if err != nil {

@@ -279,14 +279,14 @@ func TestMCPEnvToolsCarryImportantFlagEndToEnd(t *testing.T) {
 	testutil.SetupTestEnv(t)
 	engine := newMCPTestEngine(t)
 	setMCPSwitches(t, true, true)
-	admin := testutil.MustCreateUser(t, "mcp-env-important", "admin")
-	token := testutil.MustCreateAccessToken(t, admin.Username, admin.Role)
+	// v4.0.4 起 MCP 只认显式勾了 mcp 的应用
+	app := testutil.MustCreateOpenApp(t, "mcp-env-important", "envs,mcp")
 	mustCreateEnvVars(t,
 		&model.EnvVar{Name: "CFG_IMPORTANT", Value: "1", Enabled: true, Position: 1000, Important: true},
 		&model.EnvVar{Name: "PLAIN", Value: "2", Enabled: true, Position: 2000},
 	)
 
-	session := connectMCPSession(t, engine, "Bearer "+token)
+	session := connectMCPSession(t, engine, mcpBasicAuth(app.AppKey, app.AppSecret))
 	for _, tool := range []string{"list_envs", "export_envs"} {
 		result, text := mcpCallText(t, session, tool, map[string]any{})
 		if result.IsError || !strings.Contains(text, `"important":true`) || !strings.Contains(text, `"important":false`) {

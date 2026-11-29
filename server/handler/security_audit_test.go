@@ -193,15 +193,16 @@ func TestSecurityAuditWriteFailureDoesNotBreakOperation(t *testing.T) {
 	}
 }
 
-// 系统命令行：命令起来了记一条，只留前 200 个字符。
-func TestSecurityAuditRecordsConsoleRunTruncated(t *testing.T) {
+// 系统命令行：命令起来了记一条，记完整命令（v4.0.4 去掉了 200 字符截断：事故复盘时长命令后半截查不到）。
+func TestSecurityAuditRecordsConsoleRunFullCommand(t *testing.T) {
 	requireBash(t)
 	testutil.SetupTestEnv(t)
 
 	engine := newConsoleTestEngine(t)
 	token := mustConsoleAdminToken(t, "audit-console-admin")
 
-	command := "echo " + strings.Repeat("长", 300)
+	// 比旧的 200 字上限与审计字段旧的 512 字上限都长
+	command := "echo " + strings.Repeat("长", 900)
 	runID := mustStartConsoleCommand(t, engine, token, command)
 	// 等命令跑完再断言、再返回：Windows 上进程占着临时目录当 cwd 会让清理失败
 	awaitConsoleRunDone(t, engine, token, runID)
@@ -210,12 +211,8 @@ func TestSecurityAuditRecordsConsoleRunTruncated(t *testing.T) {
 	if len(rows) != 1 {
 		t.Fatalf("执行命令应写 1 条审计，实际 %d 条", len(rows))
 	}
-	detail := strings.TrimSuffix(rows[0].Detail, "…")
-	if utf8.RuneCountInString(detail) != auditConsoleCommandMaxRunes {
-		t.Fatalf("审计里的命令应截成 %d 个字符，实际 %d 个：%q", auditConsoleCommandMaxRunes, utf8.RuneCountInString(detail), detail)
-	}
-	if !strings.HasPrefix(command, detail) {
-		t.Fatalf("审计里应是命令的开头部分，实际 %q", detail)
+	if rows[0].Detail != command {
+		t.Fatalf("审计里应是完整命令（%d 个字符），实际 %d 个：%q", utf8.RuneCountInString(command), utf8.RuneCountInString(rows[0].Detail), rows[0].Detail)
 	}
 	if rows[0].Username != "audit-console-admin" {
 		t.Fatalf("操作者应是执行命令的管理员，实际 %q", rows[0].Username)

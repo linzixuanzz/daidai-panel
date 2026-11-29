@@ -12,19 +12,24 @@ import (
 
 // 订阅的增删改与启停（#139），对应 POST /subscriptions、PUT / DELETE /subscriptions/:id、PUT /subscriptions/:id/enable|disable。
 func (t *toolset) registerSubscriptionWriteTools(s *mcp.Server) {
-	addWriteTool(s, "create_subscription", "新建订阅",
-		"新建一个订阅（Git 仓库或单文件），建好即启用：填了 schedule 会按它自动拉取，也可以随后用 pull_subscription 立即拉取一次。"+
-			"拉取会把脚本同步进脚本目录，并按设置自动增删任务；pre_script / hook_script 会以面板的权限执行。",
-		writeHints{}, t.createSubscription)
-	addWriteTool(s, "update_subscription", "修改订阅",
-		"按 ID 修改订阅设置，只改传入的字段，原值被覆盖。改动在下一次拉取时生效。",
-		writeHints{destructive: true, idempotent: true}, t.updateSubscription)
 	addWriteTool(s, "delete_subscription", "删除订阅",
 		"按 ID 删除订阅及其拉取记录，不可恢复；已经同步到脚本目录的文件和已建的任务不会被删除。面板对不存在的 ID 也会回成功，请先用 list_subscriptions 确认 ID。",
 		writeHints{destructive: true, idempotent: true}, t.deleteSubscription)
 	addWriteTool(s, "set_subscription_enabled", "启用或禁用订阅",
 		"打开或关闭订阅的启用开关：禁用后不再按 schedule 自动拉取（仍可手动拉取），已同步的脚本与任务不受影响。",
 		writeHints{idempotent: true}, t.setSubscriptionEnabled)
+
+	// 执行代码档（v4.0.4）：只有 mcp_allow_mutations 与 mcp_allow_exec 同时开启才注册。
+	if !t.allowExec {
+		return
+	}
+	addExecTool(s, "create_subscription", "新建订阅",
+		"新建一个订阅（Git 仓库或单文件），建好即启用：填了 schedule 会按它自动拉取，也可以随后用 pull_subscription 立即拉取一次。"+
+			"拉取会把脚本同步进脚本目录，并按设置自动增删任务；pre_script / hook_script 会以面板的权限执行。",
+		writeHints{}, t.createSubscription)
+	addExecTool(s, "update_subscription", "修改订阅",
+		"按 ID 修改订阅设置，只改传入的字段，原值被覆盖。改动在下一次拉取时生效。",
+		writeHints{destructive: true, idempotent: true}, t.updateSubscription)
 }
 
 // subscriptionFields 是新建与修改共用的可选字段，指针为 nil 表示没传。

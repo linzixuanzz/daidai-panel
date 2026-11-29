@@ -60,7 +60,7 @@ const helpText = `ddp - 呆呆面板容器内置命令
   5. service install 目前会在 Linux 上安装 systemd 守护，并让二进制更新时自动停启该服务。
   6. script / env / list / logs 这类命令不会依赖面板前端，容器里直接可用。
   7. mcp 以 stdio 方式运行 MCP 服务，给 Claude Desktop 等 AI 客户端拉起（stdout 只输出协议消息）。
-      先在面板「系统设置 → MCP 服务」开启；凭据用「Open API」里创建的应用，也可用环境变量
+      先在面板「系统设置 → MCP 服务」开启；凭据用「Open API」里创建、并勾选了「MCP 接入」的应用，也可用环境变量
       DDP_MCP_URL / DDP_MCP_APP_KEY / DDP_MCP_APP_SECRET 传入。Docker 部署时客户端里的命令写成
       docker exec -i <容器名> ddp mcp ...（-i 不能少）。完整说明见 ddp mcp --help。
 

@@ -254,11 +254,12 @@ function notFound(message: string): never {
  * 只给「服务端在同一处也会回 400」的地方用，文案逐字抄服务端；
  * 别拿它顶替 blocked() —— 那是「演示环境做不了」，会额外弹一条 warning。
  */
-function badRequest(message: string): never {
+function badRequest(message: string, code?: string): never {
   throw new AxiosError(message, 'ERR_BAD_REQUEST', undefined, null, {
     status: 400,
     statusText: 'Bad Request',
-    data: { error: message },
+    // 服务端带错误码的 400（例如安全开关接口的 password_required）把 code 一起给，前端要按它分支
+    data: code ? { error: message, code } : { error: message },
     headers: {},
     config: { headers: {} },
   } as unknown as AxiosResponse)
@@ -842,6 +843,9 @@ route('GET', '/system/console/meta', () => ({
   distribution: 'alpine',
   // 与配置项 console_timeout_minutes 的注册默认值一致
   timeout_minutes: 30,
+  // v4.0.4：跟着演示库里的 console_enabled 走（设置页「任务运行」卡能切）。
+  // 访客看不到差别：available=false 的红色 alert 优先于「未开启」的说明，输入区照样整排禁用
+  enabled: db().configs['console_enabled']?.value === 'true',
 }))
 
 /**
@@ -987,6 +991,46 @@ route('DELETE', '/configs/:key', (ctx) => {
   const key = ctx.vars['key'] ?? ''
   delete db().configs[key]
   return { message: '配置已删除' }
+})
+
+/**
+ * v4.0.4 安全开关（MCP 三项 + 系统命令行）：PUT /system/security-switches。
+ *
+ * 照服务端的口径走一遍，让访客在设置页切开关时看到的流程与真实面板一致：
+ *   - 有一项从关变开就要密码（演示站的 2FA 状态恒为未开启，所以不要验证码）；演示站没有真实密码，任意非空都算对；
+ *   - 依赖关系：开写入要先开 MCP，开执行要先开写入；关父开关时子开关一并关掉；
+ *   - 返回四项的最终状态。
+ * 不推送安全提醒、不写审计：演示站没有通知渠道，审计列表是固定剧本。
+ */
+route('PUT', '/system/security-switches', (ctx) => {
+  const body = bodyObject(ctx)
+  const keys = ['mcp_enabled', 'mcp_allow_mutations', 'mcp_allow_exec', 'console_enabled'] as const
+  const current: Record<(typeof keys)[number], boolean> = {
+    mcp_enabled: false,
+    mcp_allow_mutations: false,
+    mcp_allow_exec: false,
+    console_enabled: false,
+  }
+  for (const key of keys) current[key] = db().configs[key]?.value === 'true'
+
+  const next = { ...current }
+  for (const key of keys) {
+    if (typeof body[key] === 'boolean') next[key] = body[key]
+  }
+  // 关父开关时子开关一并关掉（与服务端同口径）
+  if (current.mcp_enabled && !next.mcp_enabled) {
+    next.mcp_allow_mutations = false
+    next.mcp_allow_exec = false
+  }
+  if (current.mcp_allow_mutations && !next.mcp_allow_mutations) next.mcp_allow_exec = false
+  if (next.mcp_allow_mutations && !next.mcp_enabled) badRequest('请先开启 MCP 服务', 'invalid_switch_combo')
+  if (next.mcp_allow_exec && !next.mcp_allow_mutations) badRequest('请先开启允许写入', 'invalid_switch_combo')
+
+  const enabling = keys.some((key) => !current[key] && next[key])
+  if (enabling && !String(body['password'] ?? '')) badRequest('请输入当前登录密码', 'password_required')
+
+  for (const key of keys) setConfigValue(key, next[key] ? 'true' : 'false')
+  return { message: '已保存', data: next }
 })
 
 // ===========================================================================
@@ -2956,11 +3000,13 @@ route('DELETE', '/security/ip-whitelist/:id', (ctx) => {
 })
 
 // 审计日志的演示数据：几条典型的敏感操作，时间按「现在」往前推；按 action 筛选与真实接口同口径（精确匹配）。
-// 配置修改只写键名不写值，命令只留开头，与后端的记录方式一致。
+// 配置修改只写键名不写值；v4.0.4 起执行系统命令记的是完整命令（第 9 条是一条长命令，演示列表里的省略与「查看全部」）。
 route('GET', '/security/audit-logs', (ctx) => {
   const now = Date.now()
   const ago = (minutes: number) => new Date(now - minutes * 60_000).toISOString()
   const rows = [
+    { id: 10, user_id: 1, username: 'demo', action: 'security_switch.update', detail: '关闭了系统命令行', ip: '192.168.1.20', created_at: ago(3) },
+    { id: 9, user_id: 1, username: 'demo', action: 'console.run', detail: 'cd /app/Dumb-Panel/scripts && for f in $(ls *.py); do echo "== $f =="; python3 -m py_compile "$f" && echo ok || echo "语法错误：$f"; done; pip3 list --outdated --format=columns 2>/dev/null | head -n 50; df -h /app; du -sh /app/Dumb-Panel/scripts/* | sort -rh | head -n 20', ip: '192.168.1.20', created_at: ago(4) },
     { id: 8, user_id: 1, username: 'demo', action: 'config.update', detail: '修改配置项：panel_title, proxy_url', ip: '192.168.1.20', created_at: ago(6) },
     { id: 7, user_id: 1, username: 'demo', action: 'console.run', detail: 'pip3 list --outdated', ip: '192.168.1.20', created_at: ago(25) },
     { id: 6, user_id: null, username: '应用:备份脚本（3f9a1c7e5b2d4a60）', action: 'backup.create', detail: '创建备份 backup_20260601.tgz', ip: '127.0.0.1', created_at: ago(180) },

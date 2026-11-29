@@ -2192,6 +2192,9 @@ if __name__ == '__main__':
         description: '获取所有开放 API 应用',
         auth: 'jwt',
         responseExample: JSON.stringify({ data: [{ id: 1, name: '自动化工具', client_id: 'cid_xxx', client_secret: 'cs_xxx', enabled: true, scopes: 'tasks,envs,notifications' }] }, null, 2),
+        responseFields: [
+          { name: 'data[].scopes', type: 'string', description: '应用的权限范围，逗号分隔。REST 接口认的 8 项：tasks（任务）、scripts（脚本）、envs（环境变量）、subscriptions（订阅）、logs（日志）、system（系统信息）、notifications（通知渠道）、backup（系统备份）；* 表示这 8 项全部。另有 mcp（MCP 接入，v4.0.4）：允许用这个应用的凭据连接 MCP 服务，必须单独勾选，* 不包含它' },
+        ],
       },
       {
         id: 'open-token',
@@ -2396,8 +2399,8 @@ Content-Length: 0`,
         method: 'POST',
         path: '/api/v1/mcp',
         title: '连接 MCP 服务',
-        description: '面板内置的 MCP（Model Context Protocol）服务：Claude Desktop、Cursor、Cherry Studio 等 AI 客户端连上后可以查任务、看日志、巡检失败任务，管理员放开写入后还能新建和修改任务、改环境变量、管理脚本文件、执行代码片段、管理订阅、发通知、备份与恢复，能力与开放 API 对齐。完整用法（创建应用与勾选权限、各类客户端的配置、容器内的 stdio 命令 ddp mcp）见仓库 docs/mcp.md。开关：默认关闭，在「系统设置 → MCP 服务」启用，未启用时返回 403；改完立即生效，不需要重启。鉴权二选一：Authorization: Basic base64(app_key:app_secret)，直接用「Open API」页面创建的应用凭据；或 Authorization: Bearer <令牌>，即 POST /api/open-api/token 换来的应用令牌或面板的登录令牌。注意 Basic 只有 MCP 接口认，其它开放 API 接口必须先换令牌再用 Bearer（见「开放 API → 获取开放 API Token」）。缺少凭据、凭据错误、应用已禁用、令牌无效或已过期都返回 401。能用哪些工具由应用勾选的权限范围决定，每次工具调用都记进「Open API」页面的调用日志，并计入应用的调用频率。协议是 Streamable HTTP 的无状态模式：请求体是 JSON-RPC 2.0，必须带 Content-Type: application/json 和 Accept: application/json, text/event-stream（缺前者回 415、缺后者回 400），每个 POST 独立处理、直接返回 JSON；GET / DELETE 返回 405。带 Origin 头的浏览器请求，来源必须与面板同源、在局域网 IP 下或在 config.yaml 的 cors.origins 里，否则返回 403。旧前缀 /api/mcp 同样可用。',
-        auth: 'jwt',
+        description: '面板内置的 MCP（Model Context Protocol）服务：Claude Desktop、Cursor、Cherry Studio 等 AI 客户端连上后可以查任务、看日志、巡检失败任务；管理员打开「允许写入」后还能运行和停止任务、改环境变量、管理脚本文件、管理订阅、发通知、创建备份；再打开「允许执行代码类工具」后还能执行代码片段、保存与运行脚本、新建和修改任务与订阅。完整用法（创建应用与勾选权限、各类客户端的配置、容器内的 stdio 命令 ddp mcp）见仓库 docs/mcp.md。开关：MCP 服务、允许写入、允许执行代码类工具三项都默认关闭，后一项依赖前一项，在「系统设置 → MCP 服务」打开；打开任意一项都要验证当前登录密码（开了两步验证还要验证码）并会向默认通知渠道推送安全提醒，这三个键只能经 PUT /api/system/security-switches 修改，通用配置接口改不了。未启用时返回 403；改完立即生效，不需要重启。鉴权只认开放 API 应用，二选一：Authorization: Basic base64(app_key:app_secret)，直接用「Open API」页面创建的应用凭据；或 Authorization: Bearer <应用令牌>，即 POST /api/open-api/token 换来的令牌。网页 / APP 的登录令牌、脚本里的 DAIDAI_TOKEN 一律 403。应用的权限范围里还必须单独勾选「MCP 接入」（scope 为 mcp，勾了 * 也不算），否则 403。注意 Basic 只有 MCP 接口认，其它开放 API 接口必须先换令牌再用 Bearer（见「开放 API → 获取开放 API Token」）。缺少凭据、凭据错误、应用不存在或已禁用、令牌无效或已过期都返回 401。能用哪些工具由应用勾选的其它权限范围决定，每次工具调用都记进「Open API」页面的调用日志，并计入应用的调用频率；所有工具输出里的环境变量值一律遮蔽，需要明文请在面板网页端查看。协议是 Streamable HTTP 的无状态模式：请求体是 JSON-RPC 2.0，必须带 Content-Type: application/json 和 Accept: application/json, text/event-stream（缺前者回 415、缺后者回 400），每个 POST 独立处理、直接返回 JSON；GET / DELETE 返回 405。带 Origin 头的浏览器请求，来源必须与面板同源、在局域网 IP 下或在 config.yaml 的 cors.origins 里，否则返回 403。旧前缀 /api/mcp 同样可用。',
+        auth: 'open_api',
         extraHeaders: { Accept: 'application/json, text/event-stream' },
         bodyParams: [
           { name: 'jsonrpc', type: 'string', required: true, description: '固定为 "2.0"', example: '2.0' },
@@ -2450,10 +2453,10 @@ Content-Length: 0`,
           },
         }, null, 2),
         responseFields: [
-          { name: 'result.tools', type: 'array', description: '当前凭据可用的工具（name / title / description / inputSchema / annotations）。只开启 MCP 时是 16 个查询类工具，打开「允许写入与执行工具」后是 46 个；示例只列出一个、省略了部分参数' },
+          { name: 'result.tools', type: 'array', description: '当前凭据可用的工具（name / title / description / inputSchema / annotations）。只开启 MCP 时是 16 个查询类工具，打开「允许写入」后是 36 个，再打开「允许执行代码类工具」后是 44 个；示例只列出一个、省略了部分参数' },
           { name: 'result.tools[].annotations', type: 'object', description: 'readOnlyHint=true 为查询类工具；写入类为 false，其中会改动或删除已有数据的还带 destructiveHint=true' },
-          { name: '403', type: 'tip', description: 'MCP 服务未开启时返回 {"error":"MCP 服务未开启，请管理员在「系统设置 → MCP 服务」中启用"}；浏览器来源不在放行范围内也是 403' },
-          { name: '401', type: 'tip', description: '缺少凭据、应用凭据无效、应用已被禁用、令牌无效 / 过期 / 已撤销，都返回 {"error":"…"}，不含任何工具信息' },
+          { name: '403', type: 'tip', description: 'MCP 服务未开启时返回 {"error":"MCP 服务未开启，请管理员在「系统设置 → MCP 服务」中启用"}；用登录令牌或脚本令牌连接返回 {"error":"MCP 只接受开放 API 应用凭据（Basic app_key:app_secret 或应用令牌），不接受登录令牌"}；应用没勾「MCP 接入」返回 {"error":"该应用未授权 MCP：请在「开放 API」中为它勾选「MCP 接入」"}；浏览器来源不在放行范围内也是 403。都不含任何工具信息' },
+          { name: '401', type: 'tip', description: '缺少凭据、应用凭据无效、应用不存在或已被禁用、令牌无效 / 过期，都返回 {"error":"…"}，不含任何工具信息' },
           { name: '405', type: 'tip', description: 'GET / DELETE 一律返回 405（带 Allow: POST）：服务是无状态的，不提供 SSE 长连接和会话' },
         ],
       },
@@ -2462,8 +2465,8 @@ Content-Length: 0`,
         method: 'POST',
         path: '/api/v1/mcp',
         title: '调用工具与工具清单',
-        description: '用 tools/call 调用工具：params.name 是工具名，params.arguments 是参数（每个工具的参数说明见 tools/list 返回的 inputSchema）。共 46 个工具，下表按「只读 / 写入」列出，并注明各自需要应用勾选的权限范围：16 个查询类工具开启 MCP 服务即可用；30 个写入与执行类工具还要在「系统设置 → MCP 服务」打开「允许写入与执行工具」，否则 tools/list 里看不到，直接调用也会失败；其中会删除或覆盖已有数据的带 destructiveHint=true。应用没勾选对应权限、参数不对或面板接口报错时，返回 result.isError=true，文本里带原因。单次输出上限约 64KB，超出会截断并注明，列表类工具可减小 page_size 或加关键词。read_script 按字节分段读取：传 offset / limit（默认且最多 49152 字节），返回 total_bytes、next_offset 与 truncated，truncated 为 true 时用 next_offset 继续读，各段拼起来就是完整文件。list_envs、export_envs 会遮蔽名称像凭据的变量值（规则与环境变量页一致），按关键词搜索时也不会按这些变量的值匹配。脚本类工具与 /scripts/* 接口一样，不能操作 .git 等版本库元数据目录、node_modules 与 __pycache__（返回「该路径不可访问」）。',
-        auth: 'jwt',
+        description: '用 tools/call 调用工具：params.name 是工具名，params.arguments 是参数（每个工具的参数说明见 tools/list 返回的 inputSchema）。共 44 个工具，分三档，下表按「只读 / 写入 / 执行」列出，并注明各自需要应用勾选的权限范围：16 个查询类工具开启 MCP 服务即可用；20 个写入类工具还要在「系统设置 → MCP 服务」打开「允许写入」；8 个执行代码类工具（run_code、run_script、save_script、rollback_script、create_task、update_task、create_subscription、update_subscription）还要再打开「允许执行代码类工具」。没打开的档在 tools/list 里看不到，直接调用也会失败；其中会删除或覆盖已有数据的带 destructiveHint=true。写入档里新建、修改（含改名）名称属于影响运行时的环境变量会被拒绝，提示需要开启执行档：整名 NODE_OPTIONS、NODE_PATH、BASH_ENV、ENV、PATH、SHELLOPTS、PS4、PROMPT_COMMAND、PYTHONPATH、PYTHONSTARTUP、PYTHONHOME、PYTHONINSPECT、PERL5OPT、PERL5LIB、PERLLIB、RUBYOPT、RUBYLIB、JAVA_TOOL_OPTIONS、_JAVA_OPTIONS、JDK_JAVA_OPTIONS，以及 LD_、DYLD_、BASH_FUNC_、GIT_ 开头的变量（不区分大小写）。删除备份、恢复备份只能由管理员在面板网页端操作，MCP 不提供。应用没勾选对应权限、参数不对或面板接口报错时，返回 result.isError=true，文本里带原因。单次输出上限约 64KB，超出会截断并注明，列表类工具可减小 page_size 或加关键词。read_script 按字节分段读取：传 offset / limit（默认且最多 49152 字节），返回 total_bytes、next_offset 与 truncated，truncated 为 true 时用 next_offset 继续读，各段拼起来就是完整文件。所有工具输出里的环境变量值一律遮蔽并带 value_masked: true（list_envs、export_envs 以及 create_env / update_env / import_envs 等写入类工具的回显都一样），MCP 不返回环境变量明文，需要明文请在面板网页端查看；写入时传新值不受影响。脚本类工具与 /scripts/* 接口一样，不能操作 .git 等版本库元数据目录、node_modules 与 __pycache__（返回「该路径不可访问」）。',
+        auth: 'open_api',
         extraHeaders: { Accept: 'application/json, text/event-stream' },
         bodyParams: [
           { name: 'jsonrpc', type: 'string', required: true, description: '固定为 "2.0"', example: '2.0' },
@@ -2495,8 +2498,8 @@ Content-Length: 0`,
           { name: 'list_task_labels', type: '只读', description: '权限 tasks。全部任务用过的自定义标签及各自的任务数，按名称升序；不含「分组:名称」与订阅这两类内部标签（分组用 list_tasks 的 group 筛选），标签名可传给 list_tasks 的 label 筛选任务（模糊匹配）' },
           { name: 'list_logs', type: '只读', description: '权限 logs。执行记录，可按任务、结果筛选，适合巡检失败任务' },
           { name: 'get_log', type: '只读', description: '权限 logs。按执行记录 ID 查看日志正文，过长只保留末尾' },
-          { name: 'list_envs', type: '只读', description: '权限 envs。查询环境变量，名称像凭据的变量值会被遮蔽；输出带 important（用户标为「重要」的变量，面板不拦删除）' },
-          { name: 'export_envs', type: '只读', description: '权限 envs。不分页导出环境变量（格式与 import_envs 一致），敏感变量同样遮蔽；输出带 important' },
+          { name: 'list_envs', type: '只读', description: '权限 envs。查询环境变量，值一律遮蔽（value_masked: true）；输出带 important（用户标为「重要」的变量，面板不拦删除）' },
+          { name: 'export_envs', type: '只读', description: '权限 envs。不分页导出环境变量（格式与 import_envs 一致），值同样一律遮蔽；输出带 important' },
           { name: 'list_scripts', type: '只读', description: '权限 scripts。脚本文件扁平列表' },
           { name: 'get_script_tree', type: '只读', description: '权限 scripts。脚本目录树，可按 path 只看子目录、按 max_depth 限制层数' },
           { name: 'read_script', type: '只读', description: '权限 scripts。按字节分段读取脚本内容（offset / limit），返回 total_bytes、next_offset、truncated' },
@@ -2510,28 +2513,27 @@ Content-Length: 0`,
           { name: 'set_task_enabled', type: '写入', description: '权限 tasks。启用或禁用任务' },
           { name: 'batch_task_action', type: '写入', description: '权限 tasks。批量 enable / disable / run / stop / pin / unpin / delete，delete 不删脚本文件' },
           { name: 'batch_set_task_notify', type: '写入', description: '权限 tasks。批量开启 / 关闭失败、成功、终止通知，只改传入的开关；用 ids 指定任务，或 all=true 改全部任务；不改通知渠道（对应 PUT /api/tasks/batch/notify）' },
-          { name: 'create_task', type: '写入', description: '权限 tasks。新建任务（名称、命令、定时规则、类型、超时、标签等），建好即启用' },
-          { name: 'update_task', type: '写入', description: '权限 tasks。按 ID 修改任务，只改传入的字段；脚本改名后可用它同步命令；不改可用环境变量范围（只能在网页或 APP 里设置）' },
-          { name: 'create_env', type: '写入', description: '权限 envs。新建环境变量' },
-          { name: 'update_env', type: '写入', description: '权限 envs。按 ID 修改环境变量，只改传入的字段' },
+          { name: 'create_task', type: '执行', description: '权限 tasks。新建任务（名称、命令、定时规则、类型、超时、标签等），建好即启用；任务命令是任意 shell，所以归执行档' },
+          { name: 'update_task', type: '执行', description: '权限 tasks。按 ID 修改任务，只改传入的字段；脚本改名后可用它同步命令；不改可用环境变量范围（只能在网页或 APP 里设置）' },
+          { name: 'create_env', type: '写入', description: '权限 envs。新建环境变量；名称属于影响运行时的变量（NODE_OPTIONS、PATH、LD_* 等）时需要执行档' },
+          { name: 'update_env', type: '写入', description: '权限 envs。按 ID 修改环境变量，只改传入的字段；原名或新名属于影响运行时的变量时需要执行档' },
           { name: 'delete_env', type: '写入', description: '权限 envs。按 ID 删除环境变量' },
           { name: 'batch_env_action', type: '写入', description: '权限 envs。批量 enable / disable / delete 环境变量' },
-          { name: 'import_envs', type: '写入', description: '权限 envs。批量导入：merge（默认）覆盖名称与备注相同的变量；merge_value 把名称与值都相同的视为同一条、其余新增；replace 先删除全部现有变量再导入。条目可带 important：merge 只标不取消；replace 会连重要变量一起删除' },
-          { name: 'save_script', type: '写入', description: '权限 scripts。新建或覆盖脚本，保留历史版本，可用 rollback_script 回滚' },
-          { name: 'run_script', type: '写入', description: '权限 scripts。调试运行脚本并等待最多约 50 秒；仍在运行时返回 run_id，用它再调用可继续取输出，加 stop: true 可停止' },
-          { name: 'run_code', type: '写入', description: '权限 scripts。不落盘直接执行代码片段（shell / bash / python / javascript / node / typescript / go），等待与续取方式同 run_script' },
+          { name: 'import_envs', type: '写入', description: '权限 envs。批量导入：merge（默认）覆盖名称与备注相同的变量；merge_value 把名称与值都相同的视为同一条、其余新增；replace 先删除全部现有变量再导入。条目可带 important：merge 只标不取消；replace 会连重要变量一起删除。含影响运行时的变量时需要执行档' },
+          { name: 'save_script', type: '执行', description: '权限 scripts。新建或覆盖脚本，保留历史版本，可用 rollback_script 回滚' },
+          { name: 'run_script', type: '执行', description: '权限 scripts。调试运行脚本并等待最多约 50 秒；仍在运行时返回 run_id，用它再调用可继续取输出，加 stop: true 可停止' },
+          { name: 'run_code', type: '执行', description: '权限 scripts。不落盘直接执行代码片段（shell / bash / python / javascript / node / typescript / go），等待与续取方式同 run_script' },
           { name: 'delete_script', type: '写入', description: '权限 scripts。删除文件，或 type=directory 删除整个目录' },
           { name: 'batch_delete_scripts', type: '写入', description: '权限 scripts。一次删除最多 100 个文件或目录，返回失败项' },
           { name: 'rename_script / move_script / copy_script', type: '写入', description: '权限 scripts。重命名、移动、复制文件或目录，目标已有同名文件会被覆盖' },
-          { name: 'rollback_script', type: '写入', description: '权限 scripts。把脚本恢复到某个历史版本' },
+          { name: 'rollback_script', type: '执行', description: '权限 scripts。把脚本恢复到某个历史版本' },
           { name: 'pull_subscription', type: '写入', description: '权限 subscriptions。立即拉取订阅，在后台进行' },
-          { name: 'create_subscription / update_subscription', type: '写入', description: '权限 subscriptions。新建、修改订阅（修改只改传入的字段）' },
+          { name: 'create_subscription / update_subscription', type: '执行', description: '权限 subscriptions。新建、修改订阅（修改只改传入的字段）；订阅的 pre_script / hook_script 是任意 shell，改仓库地址后还会把别人的脚本拉进来自动建任务，所以归执行档' },
           { name: 'delete_subscription', type: '写入', description: '权限 subscriptions。删除订阅及其拉取记录，不删已同步的脚本与任务' },
           { name: 'set_subscription_enabled', type: '写入', description: '权限 subscriptions。启用或禁用订阅' },
           { name: 'send_notification', type: '写入', description: '权限 notifications。通过已配置的渠道发通知，可按渠道 ID / 名称 / 类型指定' },
-          { name: 'create_backup / delete_backup', type: '写入', description: '权限 backup。创建（可只备份部分内容、可加密）或删除备份文件；删除只能用管理员账号的登录令牌连接，应用凭据调用会被拒绝' },
-          { name: 'restore_backup', type: '写入', description: '用备份覆盖当前数据：备份包含的每一项都会先清空再写入，恢复配置还会替换开放 API 应用；恢复后请重启面板。只能用管理员账号的登录令牌连接，应用凭据即使有 backup 权限也会被拒绝' },
-          { name: 'scripts / tasks 权限', type: 'tip', description: 'run_code、保存脚本再运行、新建或修改任务命令，都等于能在面板上执行任意代码；envs 权限能改写所有凭据；backup 权限能创建并下载包含全部数据的备份。请只授予完全信任的客户端' },
+          { name: 'create_backup', type: '写入', description: '权限 backup。创建备份文件（可只备份部分内容、可加密）；删除与恢复备份 MCP 不提供，只能由管理员在面板网页端操作' },
+          { name: '执行档', type: 'tip', description: '打开「允许执行代码类工具」就等于允许 AI 在面板所在的服务器上执行任意代码；envs 权限能改写所有凭据；backup 权限能创建并下载包含全部数据的备份。请只把勾了「MCP 接入」的应用凭据交给完全信任的客户端，不用时关掉开关' },
         ],
       },
     ],
@@ -2564,6 +2566,29 @@ Content-Length: 0`,
           { name: 'v4.0 外观配置项', type: 'tip', description: 'panel_theme_preset、panel_accent_color、panel_background_effect、panel_background_image、panel_glass_blur、panel_density、panel_custom_css 七项与 panel_shape_style 一样只对网页端生效，取值见 GET /api/system/panel-settings' },
           { name: '取值校验', type: 'tip', description: '不合法时返回 400 和中文原因：panel_accent_color 只接受空或 #rrggbb；panel_glass_blur 只接受空或 0~40 的整数；panel_custom_css 最长 32768 字节，不允许 @import、url() 引用 http: / https: / // 外部地址（url(data:…) 可以）、expression(、javascript:、behavior:、</style' },
           { name: '中途失败', type: 'tip', description: '逐键保存，某一项校验失败时它之前的键已经写入' },
+          { name: '安全开关', type: 'tip', description: 'mcp_enabled、mcp_allow_mutations、mcp_allow_exec、console_enabled 四个键（v4.0.4）不能经本接口修改：带了它们且值与当前相同时忽略这几项、照常保存其它项；值要变就整个请求 400 {"error":"MCP 与系统命令行的开关请在系统设置对应卡片里修改（需要验证密码）","code":"security_switch_protected"}，什么都不写。POST /api/configs 同样如此，DELETE /api/configs/:key 对这四个键一律 400。请改用 PUT /api/system/security-switches' },
+        ],
+      },
+      {
+        id: 'security-switches-update',
+        method: 'PUT',
+        path: '/api/system/security-switches',
+        title: '修改安全开关',
+        description: '修改 MCP 服务、MCP 允许写入、MCP 允许执行代码类工具、系统命令行这四个「安全开关」（v4.0.4），它们只能经本接口修改。权限：仅管理员账号本人的登录令牌（RequireUserToken + RequireAdmin），开放 API 应用令牌、脚本令牌一律 403。省略的字段不改。只要有任意一项从关变开，就必须带当前登录用户的 password；该用户开了两步验证时还要带 totp_code（一个码只能用一次）。只关不开时不需要任何验证。依赖：最终状态里 mcp_allow_mutations=true 要求 mcp_enabled=true，mcp_allow_exec=true 要求 mcp_allow_mutations=true，否则 400；关父开关时子开关一并关掉（关 MCP = 三项全关；关写入 = 执行也关）。每项变化都写一条安全审计；有任意一项被开启时，会异步向默认通知渠道推送一条「呆呆面板安全提醒」（含账号、时间、来源 IP 与开启了哪几项），发送失败不影响保存。关闭系统命令行时，正在运行的命令会被立即终止。错误一律不用 401，而是 400 / 429 带 code。',
+        auth: 'jwt',
+        bodyParams: [
+          { name: 'mcp_enabled', type: 'boolean', description: 'MCP 服务', example: 'true' },
+          { name: 'mcp_allow_mutations', type: 'boolean', description: 'MCP 允许写入，要求 mcp_enabled 为 true' },
+          { name: 'mcp_allow_exec', type: 'boolean', description: 'MCP 允许执行代码类工具，要求 mcp_allow_mutations 为 true' },
+          { name: 'console_enabled', type: 'boolean', description: '启用系统命令行' },
+          { name: 'password', type: 'string', description: '当前登录用户的密码；有任意一项从关变开时必填', example: 'your-password' },
+          { name: 'totp_code', type: 'string', description: '6 位两步验证码；有任意一项从关变开、且该用户开了两步验证时必填' },
+        ],
+        responseExample: JSON.stringify({ message: '已保存', data: { mcp_enabled: true, mcp_allow_mutations: false, mcp_allow_exec: false, console_enabled: false } }, null, 2),
+        responseFields: [
+          { name: 'data', type: 'object', description: '保存后的最终状态（四项都有），以它为准：关父开关时子开关会被一并关掉' },
+          { name: '400', type: 'tip', description: '{"error":"…","code":"…"}：password_required（请输入当前登录密码）、invalid_password（密码错误）、two_factor_required（请输入两步验证码）、invalid_totp（两步验证码错误）、invalid_switch_combo（请先开启 MCP 服务 / 请先开启允许写入）' },
+          { name: '429', type: 'tip', description: '同一用户 15 分钟内连续 5 次密码或验证码错误后锁定 15 分钟：{"error":"验证失败次数过多，请 15 分钟后再试","code":"too_many_attempts"}' },
         ],
       },
     ],
@@ -2696,7 +2721,7 @@ Content-Length: 0`,
         method: 'GET',
         path: '/api/system/console/meta',
         title: '获取命令行环境信息',
-        description: '获取网页版系统命令行的运行环境，供前端渲染表头与前置提示；响应是扁平结构，不套 data 层。权限：仅登录管理员（RequireAdmin），应用令牌（OpenAPI Token）不可用、一律 403 —— 这是刻意设计，因为这组接口等价于「在面板里跑任意系统命令」。边界：一次只跑一条命令（可多行），不是交互式终端，不保留 cd 与变量状态，工作目录固定为面板脚本目录（即响应里的 work_dir）。超时：单条命令的时长上限由系统配置 console_timeout_minutes 决定（默认 30 分钟，可调区间 1-720），到点终止整个进程组。',
+        description: '获取网页版系统命令行的运行环境，供前端渲染表头与前置提示；响应是扁平结构，不套 data 层。开关：v4.0.4 起系统命令行默认关闭，由安全开关 console_enabled 控制（「系统设置 → 任务运行 → 启用系统命令行」，打开要验证当前密码，只能经 PUT /api/system/security-switches 修改）；本接口不受开关影响，照常 200，用 enabled 字段告诉前端是否已开启。权限：仅登录管理员（RequireAdmin），应用令牌（OpenAPI Token）不可用、一律 403 —— 这是刻意设计，因为这组接口等价于「在面板里跑任意系统命令」。边界：一次只跑一条命令（可多行），不是交互式终端，不保留 cd 与变量状态，工作目录固定为面板脚本目录（即响应里的 work_dir）。超时：单条命令的时长上限由系统配置 console_timeout_minutes 决定（默认 30 分钟，可调区间 1-720），到点终止整个进程组。',
         auth: 'jwt',
         responseExample: JSON.stringify({
           available: true,
@@ -2707,9 +2732,11 @@ Content-Length: 0`,
           package_manager: 'apk',
           distribution: 'alpine',
           timeout_minutes: 30,
+          enabled: true,
         }, null, 2),
         responseFields: [
           { name: 'available', type: 'boolean', description: '命令行是否可用。PATH 里找不到 bash 时为 false，此时执行接口也会直接返回 400' },
+          { name: 'enabled', type: 'boolean', description: '管理员是否打开了「启用系统命令行」（配置项 console_enabled，默认 false）。false 时执行接口返回 403 code=console_disabled' },
           { name: 'unavailable_reason', type: 'string', description: 'available=false 时的原因说明，可用时为空字符串' },
           { name: 'shell', type: 'string', description: '执行命令用的 Shell，固定为 bash（命令走 bash -s 的标准输入）' },
           { name: 'work_dir', type: 'string', description: '命令的工作目录，固定是面板脚本目录，与脚本管理里看到的路径一致' },
@@ -2724,7 +2751,7 @@ Content-Length: 0`,
         method: 'POST',
         path: '/api/system/console/run',
         title: '执行命令',
-        description: '提交一条命令并立即返回（201），实际输出用 run_id 轮询日志接口获取。权限：仅登录管理员（RequireAdmin），应用令牌（OpenAPI Token）不可用、一律 403，因为这等价于「在面板里跑任意系统命令」。边界：一次一条命令（可多行，会被整体喂给 bash -s），不是交互式终端 —— 没有 PTY，读标准输入的交互式命令（如未加 -y 的 apt）会直接读到 EOF 退出；每次执行都是独立进程，不保留上一条的 cd 与变量状态，工作目录固定为面板脚本目录。超时：由系统配置 console_timeout_minutes 决定（默认 30 分钟），到点终止整个进程组。后台进程：命令里用 & / nohup / setsid 起出来的孙进程会继承本次运行的输出管道。不自行重定向输出时，本次运行不会随命令本身立刻收尾，而是在命令本体退出约 2 秒后（服务端给命令行设了 WaitDelay）自行结束，按命令本体的真实退出码结算（bash 正常退出即 status=success），并在输出末尾追加一行「命令已结束；仍有后台进程持有输出管道，后续输出不再收集」，此后它的输出面板收不到了。⚠️ 注意此时本次运行已经结束：再调停止或清除记录都不会再动那个进程，它会留在容器里继续跑。只有命令仍在运行时调用停止、清除记录或撞上超时，杀的才是整个进程组。想干净收尾就自行重定向（setsid nohup xxx >/dev/null 2>&1 &）；真要留常驻进程也用 setsid 启动（定时 / 手动任务结束时会清理留在进程组里的后台进程，开机任务除外）。命令为空、超过 8192 字节、或系统里没有 bash 时返回 400。',
+        description: '提交一条命令并立即返回（201），实际输出用 run_id 轮询日志接口获取。权限：仅登录管理员（RequireAdmin），应用令牌（OpenAPI Token）不可用、一律 403，因为这等价于「在面板里跑任意系统命令」。边界：一次一条命令（可多行，会被整体喂给 bash -s），不是交互式终端 —— 没有 PTY，读标准输入的交互式命令（如未加 -y 的 apt）会直接读到 EOF 退出；每次执行都是独立进程，不保留上一条的 cd 与变量状态，工作目录固定为面板脚本目录。超时：由系统配置 console_timeout_minutes 决定（默认 30 分钟），到点终止整个进程组。后台进程：命令里用 & / nohup / setsid 起出来的孙进程会继承本次运行的输出管道。不自行重定向输出时，本次运行不会随命令本身立刻收尾，而是在命令本体退出约 2 秒后（服务端给命令行设了 WaitDelay）自行结束，按命令本体的真实退出码结算（bash 正常退出即 status=success），并在输出末尾追加一行「命令已结束；仍有后台进程持有输出管道，后续输出不再收集」，此后它的输出面板收不到了。⚠️ 注意此时本次运行已经结束：再调停止或清除记录都不会再动那个进程，它会留在容器里继续跑。只有命令仍在运行时调用停止、清除记录或撞上超时，杀的才是整个进程组。想干净收尾就自行重定向（setsid nohup xxx >/dev/null 2>&1 &）；真要留常驻进程也用 setsid 启动（定时 / 手动任务结束时会清理留在进程组里的后台进程，开机任务除外）。命令为空、超过 8192 字节、或系统里没有 bash 时返回 400。开关：「启用系统命令行」（console_enabled）关着时返回 403 {"error":"系统命令行未开启，请到「系统设置 → 任务运行」开启（需要验证密码）","code":"console_disabled"}；查看日志、停止、清除不受开关影响，开关被关掉时正在运行的命令会被立即终止。审计：每次提交都在安全审计里记下完整命令（面板日志里那一行仍会截断）。',
         auth: 'jwt',
         bodyParams: [
           { name: 'command', type: 'string', required: true, description: '要执行的命令，允许多行；上限 8192 字节（按字节算，中文更容易触顶），更长的脚本请存到脚本管理里再执行', example: 'ls -al' },
@@ -2923,7 +2950,9 @@ export function generateCodeExamples(endpoint: ApiEndpoint): Record<string, stri
   }
   const bodyJson = JSON.stringify(bodyObj, null, 2)
 
-  const authHeader = auth === 'jwt' ? `-H "Authorization: Bearer <TOKEN>"` : ''
+  // open_api（MCP）只认应用令牌，示例里写成 <APP_TOKEN>，免得读者拿登录令牌去试
+  const bearerToken = auth === 'open_api' ? '<APP_TOKEN>' : '<TOKEN>'
+  const authHeader = auth === 'jwt' || auth === 'open_api' ? `-H "Authorization: Bearer ${bearerToken}"` : ''
 
   let shell = `curl -X ${method} "${url}"`
   if (authHeader) shell += ` \\\n  ${authHeader}`
@@ -2931,14 +2960,14 @@ export function generateCodeExamples(endpoint: ApiEndpoint): Record<string, stri
   if (hasBody) shell += ` \\\n  -H "Content-Type: application/json" \\\n  -d '${bodyJson}'`
 
   let js = `const res = await fetch("${url}", {\n  method: "${method}",\n  headers: {\n    "Content-Type": "application/json",`
-  if (auth === 'jwt') js += `\n    "Authorization": "Bearer <TOKEN>",`
+  if (auth === 'jwt' || auth === 'open_api') js += `\n    "Authorization": "Bearer ${bearerToken}",`
   for (const [name, value] of extraHeaderEntries) js += `\n    "${name}": "${value}",`
   js += `\n  },`
   if (hasBody) js += `\n  body: JSON.stringify(${bodyJson}),`
   js += `\n})\nconst data = await res.json()\nconsole.log(data)`
 
   const pythonHeaders: string[] = []
-  if (auth === 'jwt') pythonHeaders.push(`"Authorization": "Bearer <TOKEN>"`)
+  if (auth === 'jwt' || auth === 'open_api') pythonHeaders.push(`"Authorization": "Bearer ${bearerToken}"`)
   for (const [name, value] of extraHeaderEntries) pythonHeaders.push(`"${name}": "${value}"`)
   const pythonHeadersArg = pythonHeaders.length ? ', headers=headers' : ''
 

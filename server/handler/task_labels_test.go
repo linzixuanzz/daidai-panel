@@ -269,8 +269,8 @@ func TestTaskLabelsMCPToolReachesRealRoute(t *testing.T) {
 
 	engine := newMCPTestEngine(t)
 	setMCPSwitches(t, true, false)
-	tasksApp := testutil.MustCreateOpenApp(t, "mcp-labels-tasks", "tasks")
-	envsApp := testutil.MustCreateOpenApp(t, "mcp-labels-envs", "envs")
+	tasksApp := testutil.MustCreateOpenApp(t, "mcp-labels-tasks", "tasks,mcp")
+	envsApp := testutil.MustCreateOpenApp(t, "mcp-labels-envs", "envs,mcp")
 
 	mustCreateLabeledTask(t, "签到", "京东", "分组:日常", "subscription:1")
 	mustCreateLabeledTask(t, "巡检", "京东", "监控")

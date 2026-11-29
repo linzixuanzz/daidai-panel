@@ -1,8 +1,11 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
+import { ElMessage } from 'element-plus'
 import { Clock, Document } from '@element-plus/icons-vue'
+import type { SecuritySwitchUpdate } from '@/api/system'
 import type { SettingsConfigForm } from '../types'
 import { formatConfigRangeHint, type ParsedSystemConfigItem } from '../systemConfigSchema'
+import SecuritySwitchVerifyDialog from './SecuritySwitchVerifyDialog.vue'
 
 const props = defineProps<{
   configsLoading: boolean
@@ -11,7 +14,40 @@ const props = defineProps<{
   /** 全部注册项的服务端 schema，按 key 索引（useSettingsConfig 的 configSchema） */
   configSchema: Record<string, ParsedSystemConfigItem>
   onSave: () => void
+  /** useSettingsConfig 的 saveSecuritySwitches：「启用系统命令行」是安全开关，单独经它保存，失败时抛异常 */
+  onSaveSecuritySwitches: (payload: SecuritySwitchUpdate) => Promise<unknown>
 }>()
+
+// v4.0.4「启用系统命令行」：拨动即保存，不随卡片右上角的「保存配置」写回。
+// 开关只按 form 显示（不用 v-model），打开时先过验证框，取消验证时开关自己就还是关的；关闭直接保存
+const consoleSaving = ref(false)
+const consoleVerifyVisible = ref(false)
+
+async function handleConsoleSwitch(value: string | number | boolean) {
+  if (consoleSaving.value) return
+  if (value) {
+    consoleVerifyVisible.value = true
+    return
+  }
+  consoleSaving.value = true
+  try {
+    await props.onSaveSecuritySwitches({ console_enabled: false })
+    ElMessage.success('已关闭系统命令行，正在运行的命令已被终止')
+  } catch (err: any) {
+    ElMessage.error(err?.response?.data?.error || '保存失败')
+  } finally {
+    consoleSaving.value = false
+  }
+}
+
+async function submitConsoleEnable(credentials: { password: string; totp_code?: string }) {
+  consoleSaving.value = true
+  try {
+    await props.onSaveSecuritySwitches({ console_enabled: true, ...credentials })
+  } finally {
+    consoleSaving.value = false
+  }
+}
 
 // 这两项 v3.2.9 从「通用设置 → 其它配置项」兜底区挪进来：值走 form，
 // 标题、说明、取值范围仍取服务端 schema，不在 Web 另抄一份；schema 还没加载到时整项不渲染（卡片此时在 loading）
@@ -62,6 +98,24 @@ const leftoverCleanupItem = computed(() => props.configSchema.cleanup_leftover_p
       </span>
     </div>
     <div class="form-field">
+      <div class="switch-item">
+        <span class="switch-label">启用系统命令行</span>
+        <el-switch
+          :model-value="form.console_enabled"
+          :loading="consoleSaving"
+          :disabled="configsLoading"
+          inline-prompt
+          active-text="开"
+          inactive-text="关"
+          @update:model-value="handleConsoleSwitch"
+        />
+      </div>
+      <span class="form-hint">
+        依赖管理页的「系统命令行」能以面板进程的身份（容器里通常是 root）执行任意命令，默认关闭。
+        拨动即保存、不用点「保存配置」；开启时需要验证当前密码，并会向默认通知渠道推送安全提醒；关闭时正在运行的命令会被立即终止。
+      </span>
+    </div>
+    <div class="form-field">
       <label>系统命令行超时(分钟)</label>
       <el-input v-model.number="form.console_timeout_minutes" />
       <span class="form-hint">依赖管理页「系统命令行」里单条命令的最长执行时间，取值 1-720</span>
@@ -98,6 +152,13 @@ const leftoverCleanupItem = computed(() => props.configSchema.cleanup_leftover_p
       </div>
       <span v-if="leftoverCleanupItem.description" class="form-hint">{{ leftoverCleanupItem.description }}</span>
     </div>
+
+    <SecuritySwitchVerifyDialog
+      v-model:visible="consoleVerifyVisible"
+      :enabling="['系统命令行']"
+      :submit="submitConsoleEnable"
+      @success="ElMessage.success('已开启系统命令行')"
+    />
   </el-card>
 </template>
 

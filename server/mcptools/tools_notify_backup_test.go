@@ -106,83 +106,17 @@ func TestListAndCreateBackup(t *testing.T) {
 	}
 }
 
-func TestDeleteBackupChecksExistenceFirst(t *testing.T) {
-	fake := &fakeDispatcher{respond: func(call recordedCall) (int, any, error) {
-		switch {
-		case call.method == http.MethodGet && call.path == "/system/backups":
-			return http.StatusOK, map[string]any{"data": []any{map[string]any{"name": "a.tar.gz"}}}, nil
-		case call.method == http.MethodDelete && call.path == "/system/backup":
-			return http.StatusOK, map[string]any{"message": "删除成功"}, nil
-		}
-		return http.StatusTeapot, map[string]any{"error": "unexpected"}, nil
-	}}
-	session := connectTestClient(t, fake, true)
-
-	result, text := callTool(t, session, "delete_backup", map[string]any{"filename": "b.tar.gz"})
-	if !result.IsError || !strings.Contains(text, "不存在") {
-		t.Fatalf("删除不存在的备份应当报错（面板对不存在的文件也回成功），实际 %s", text)
-	}
-	for _, call := range fake.recorded() {
-		if call.method == http.MethodDelete {
-			t.Fatal("备份不存在时不应发出 DELETE")
-		}
-	}
-
-	result, text = callTool(t, session, "delete_backup", map[string]any{"filename": "a.tar.gz"})
-	if result.IsError {
-		t.Fatalf("删除存在的备份不应失败: %s", text)
-	}
-	calls := fake.recorded()
-	last := calls[len(calls)-1]
-	if last.method != http.MethodDelete || last.query.Get("filename") != "a.tar.gz" {
-		t.Fatalf("应当以 DELETE /system/backup?filename= 删除，实际 %s %s %v", last.method, last.path, last.query)
-	}
-}
-
-func TestRestoreBackupForwardsAndWarns(t *testing.T) {
-	fail := false
-	fake := &fakeDispatcher{respond: func(recordedCall) (int, any, error) {
-		if fail {
-			return http.StatusInternalServerError, map[string]any{"error": "恢复失败: 加密备份需要密码"}, nil
-		}
-		return http.StatusOK, map[string]any{"message": "恢复成功"}, nil
-	}}
-	session := connectTestClient(t, fake, true)
-
-	result, text := callTool(t, session, "restore_backup", map[string]any{"filename": "a.enc", "password": "p"})
-	if result.IsError {
-		t.Fatalf("restore_backup 不应失败: %s", text)
-	}
-	call := fake.recorded()[0]
-	if call.method != http.MethodPost || call.path != "/system/restore" || !reflect.DeepEqual(call.body, map[string]any{"filename": "a.enc", "password": "p"}) {
-		t.Fatalf("应当以 POST /system/restore 转发，实际 %s %s %#v", call.method, call.path, call.body)
-	}
-	if hint, _ := decodeObject(t, text)["hint"].(string); !strings.Contains(hint, "重启") {
-		t.Fatalf("恢复成功后应当提醒重启面板，实际 %s", text)
-	}
-
-	fail = true
-	if result, text := callTool(t, session, "restore_backup", map[string]any{"filename": "a.enc"}); !result.IsError || !strings.Contains(text, "加密备份需要密码") {
-		t.Fatalf("面板的恢复错误应当原样带回，实际 %s", text)
-	}
-
-	// 高风险工具的描述必须写明后果，客户端据此向用户确认。
-	tools := listedTools(t, session)
-	description := tools["restore_backup"].Description
-	for _, keyword := range []string{"清空", "无法找回", "create_backup", "凭据"} {
-		if !strings.Contains(description, keyword) {
-			t.Errorf("restore_backup 的描述应当写明后果（缺少 %q）: %s", keyword, description)
-		}
-	}
-}
-
-// 面板只允许管理员账号本人恢复、删除备份，应用凭据调用会 403；工具描述要提前说清，免得 AI 白试。
-func TestDestructiveBackupToolsMentionAdminOnly(t *testing.T) {
+// v4.0.4（R1.5）：MCP 只认应用身份后，删除 / 恢复备份（只挂了 RequireAdmin 的接口）永远调不到，
+// 这两个工具已删除；list_backups 的描述要说清这两件事只能在网页端做，免得 AI 去找不存在的工具。
+func TestBackupToolsUnreachableByAppsAreRemoved(t *testing.T) {
 	session := connectTestClient(t, &fakeDispatcher{respond: okResponder(map[string]any{})}, true)
 	tools := listedTools(t, session)
 	for _, name := range []string{"restore_backup", "delete_backup"} {
-		if !strings.Contains(tools[name].Description, "管理员账号") {
-			t.Errorf("%s 的描述应当说明只有管理员账号能用: %s", name, tools[name].Description)
+		if _, ok := tools[name]; ok {
+			t.Errorf("%s 应用凭据调不到，不应注册", name)
 		}
+	}
+	if description := tools["list_backups"].Description; !strings.Contains(description, "网页端") || strings.Contains(description, "restore_backup") {
+		t.Errorf("list_backups 的描述应当说明删除与恢复只能在网页端操作: %s", description)
 	}
 }

@@ -423,6 +423,16 @@
           >
             默认拒绝。留空表示该应用创建成功，但没有任何接口访问权限。
           </div>
+          <!-- MCP 接入与其它权限不是一类：它决定这个应用的凭据能不能连 MCP，「全部」也不包含它，所以一直显示这句说明 -->
+          <div
+            style="
+              margin-top: 4px;
+              color: var(--el-text-color-secondary);
+              font-size: 12px;
+            "
+          >
+            「MCP 接入」：允许用这个应用的凭据连接 MCP 服务；「全部」不包含它，需要单独勾选。连上后能用哪些工具，仍由这里勾选的其它权限决定。
+          </div>
           <!-- 上传 / 恢复 / 删除备份会覆盖或销毁数据，服务端只放行管理员账号本人，这里提前说清楚免得以为勾了就能用 -->
           <div
             v-if="form.scopesList.includes('backup')"
@@ -749,10 +759,12 @@ const apiPageSize = 10;
 
 const form = ref({ name: "", scopesList: [] as string[], rate_limit: 0 });
 
-// 这七加一项必须与服务端 middleware.OpenAPIAccess("...") 实际强制的 8 个 scope 一致。
+// 前八项必须与服务端 middleware.OpenAPIAccess("...") 实际强制的 8 个 scope 一致。
 // 少一项的后果不是报错，而是「这个权限永远勾不上」——建出来的应用调该类接口一律 403，
 // 且界面上看不出少了什么。改这里之前先跑一遍：
 //   grep -rho 'OpenAPIAccess("[a-z]*")' server --include=*.go | sort -u
+// 最后一项 mcp（v4.0.4）不是 REST 接口的权限，而是「允许用这个应用的凭据连接 MCP 服务」：
+// 由 MCP 接口自己检查，必须显式勾选，scopes 里的「*」（全部）不包含它
 const scopeOptions = [
   { label: "任务管理", value: "tasks" },
   { label: "脚本管理", value: "scripts" },
@@ -762,6 +774,7 @@ const scopeOptions = [
   { label: "系统信息", value: "system" },
   { label: "通知渠道", value: "notifications" },
   { label: "系统备份", value: "backup" },
+  { label: "MCP 接入", value: "mcp" },
 ];
 
 const scopeLabelMap: Record<string, string> = Object.fromEntries(

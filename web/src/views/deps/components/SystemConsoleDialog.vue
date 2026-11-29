@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
-import { Monitor, RefreshRight, Tickets, VideoPause, VideoPlay } from '@element-plus/icons-vue'
+import { Monitor, RefreshRight, Setting, Tickets, VideoPause, VideoPlay } from '@element-plus/icons-vue'
+import { useRouter } from 'vue-router'
 import {
   systemConsoleApi,
   type SystemConsoleMeta,
@@ -97,8 +98,18 @@ const pendingHtml = computed(() => {
 })
 
 const consoleAvailable = computed(() => meta.value?.available === true)
+// v4.0.4：管理员没在「系统设置 → 任务运行」打开「启用系统命令行」时为 false，运行接口会回 403 console_disabled。
+// 老服务端不下发 enabled 字段（那时没有这道开关），按已开启处理
+const consoleEnabled = computed(() => meta.value?.enabled !== false)
 // 元数据还没回来时也先别放行：拿不到 available 就贸然提交，只会换来一次注定失败的请求
-const canRun = computed(() => consoleAvailable.value && !metaLoading.value)
+const canRun = computed(() => consoleAvailable.value && consoleEnabled.value && !metaLoading.value)
+
+const router = useRouter()
+// 未开启时的「去设置开启」：直达设置页「任务运行」子标签（settings/index.vue 认 ?tab=task-exec）
+function goEnableConsole() {
+  visible.value = false
+  void router.push({ path: '/admin/settings', query: { tab: 'task-exec' } })
+}
 
 const packageManagerText = computed(() => meta.value?.package_manager || '未识别')
 const timeoutText = computed(() => {
@@ -291,6 +302,10 @@ async function handleRun() {
     activeRunId.value = ''
     errorText.value = err?.response?.data?.error || err?.message || '命令提交失败'
     ElMessage.error(errorText.value)
+    // 弹窗开着的时候管理员在别处关掉了命令行：重拉一次元数据，把「未开启」的说明和入口亮出来
+    if (err?.response?.data?.code === 'console_disabled') {
+      void loadMeta()
+    }
   }
 }
 
@@ -395,6 +410,7 @@ onBeforeUnmount(() => {
             <el-tag v-else size="small" type="warning" effect="plain">非 root</el-tag>
             <el-tag size="small" type="info" effect="plain">包管理器 {{ packageManagerText }}</el-tag>
             <el-tag size="small" type="info" effect="plain">超时 {{ timeoutText }}</el-tag>
+            <el-tag v-if="!consoleEnabled" size="small" type="danger" effect="plain">未开启</el-tag>
           </template>
           <el-tag v-else-if="meta" size="small" type="danger" effect="plain">不可用</el-tag>
         </div>
@@ -407,6 +423,22 @@ onBeforeUnmount(() => {
             show-icon
             :title="meta.unavailable_reason || '当前环境不支持系统命令行'"
           />
+          <!-- 环境能跑但管理员没打开开关：说明原因并给一个去设置的入口，输入区与运行按钮整排禁用 -->
+          <el-alert
+            v-else-if="meta && !consoleEnabled"
+            class="console-notice"
+            type="warning"
+            :closable="false"
+            show-icon
+            title="系统命令行未开启"
+          >
+            <div class="console-disabled__text">
+              系统命令行能以面板进程的身份执行任意命令，默认关闭。需要时请到「系统设置 → 任务运行」打开「启用系统命令行」（需要验证当前密码），用完建议关闭。
+            </div>
+            <el-button class="console-disabled__action" type="primary" size="small" @click="goEnableConsole">
+              <el-icon><Setting /></el-icon>去设置开启
+            </el-button>
+          </el-alert>
           <el-alert v-else class="console-notice" :class="{ 'is-collapsed': !noticeExpanded }" type="info" :closable="false" show-icon>
             <div class="console-notice__summary">
               <span>非交互式终端：单次独立执行，不保留 <code>cd</code> 与环境变量</span>
@@ -530,6 +562,14 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped lang="scss">
+.console-disabled__text {
+  line-height: 1.6;
+}
+
+.console-disabled__action {
+  margin-top: 8px;
+}
+
 .console-container {
   display: flex;
   gap: 16px;

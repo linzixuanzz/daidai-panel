@@ -21,6 +21,10 @@ var (
 	}
 )
 
+// v4.0.4 起 MCP 的输出不再用这套按名字猜的规则决定遮不遮：所有环境变量的值一律遮蔽（见 slimEnv）。
+// 2026-11-29 事故里 elmck、sfsyUrl、kgck 这类名字都没命中，明文进了攻击者的上下文。
+// 这个函数仍保留，作为与网页端同一份定义的对照（envsecret_test.go 的两组名单）。
+
 // IsSensitiveEnvName 判断环境变量名是否像凭据。
 func IsSensitiveEnvName(name string) bool {
 	upper := strings.ToUpper(name)
@@ -34,6 +38,36 @@ func IsSensitiveEnvName(name string) bool {
 	}
 	for _, segment := range strings.Split(upper, "_") {
 		if _, hit := sensitiveEnvNameSegments[segment]; hit {
+			return true
+		}
+	}
+	return false
+}
+
+// runtimeEnvExactNames / runtimeEnvPrefixes 是「影响脚本运行方式」的环境变量（v4.0.4，不区分大小写）：
+// 改了它们就能让面板之后跑的每个脚本先执行一段任意代码（NODE_OPTIONS=--require、BASH_ENV、LD_PRELOAD、
+// GIT_SSH_COMMAND 等），等于执行代码。MCP 写入档里创建或修改这类变量要求开启执行代码档。
+var (
+	runtimeEnvExactNames = map[string]struct{}{
+		"NODE_OPTIONS": {}, "NODE_PATH": {}, "BASH_ENV": {}, "ENV": {}, "PATH": {}, "SHELLOPTS": {},
+		"PS4": {}, "PROMPT_COMMAND": {}, "PYTHONPATH": {}, "PYTHONSTARTUP": {}, "PYTHONHOME": {},
+		"PYTHONINSPECT": {}, "PERL5OPT": {}, "PERL5LIB": {}, "PERLLIB": {}, "RUBYOPT": {}, "RUBYLIB": {},
+		"JAVA_TOOL_OPTIONS": {}, "_JAVA_OPTIONS": {}, "JDK_JAVA_OPTIONS": {},
+	}
+	runtimeEnvPrefixes = []string{"LD_", "DYLD_", "BASH_FUNC_", "GIT_"}
+)
+
+// IsRuntimeEnvName 判断环境变量名是否会影响脚本的运行方式（见上面的名单）。
+func IsRuntimeEnvName(name string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(name))
+	if upper == "" {
+		return false
+	}
+	if _, hit := runtimeEnvExactNames[upper]; hit {
+		return true
+	}
+	for _, prefix := range runtimeEnvPrefixes {
+		if strings.HasPrefix(upper, prefix) {
 			return true
 		}
 	}

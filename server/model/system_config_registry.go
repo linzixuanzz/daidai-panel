@@ -85,12 +85,37 @@ const (
 	DefaultPanelTimezone   = "Asia/Shanghai"
 )
 
-// 内置 MCP 服务（issue #128）的两个开关。HTTP 模式（handler/mcp.go）与 stdio 模式（ddp mcp）
-// 都按这两个键读，收成常量，避免两边各写一份字面量。
+// 内置 MCP 服务（issue #128）的三个开关。HTTP 模式（handler/mcp.go）与 stdio 模式（ddp mcp）
+// 都按这几个键读，收成常量，避免两边各写一份字面量。
+// mcp_allow_exec（v4.0.4）是「执行代码类工具」档：只有它和 mcp_allow_mutations 同时为 true 时，
+// run_code / run_script / save_script / create_task 这类能跑任意代码的工具才会注册。
 const (
 	MCPEnabledConfigKey        = "mcp_enabled"
 	MCPAllowMutationsConfigKey = "mcp_allow_mutations"
+	MCPAllowExecConfigKey      = "mcp_allow_exec"
 )
+
+// ConsoleEnabledConfigKey 是「系统命令行」的总开关（v4.0.4）。默认关闭，每次请求现读。
+const ConsoleEnabledConfigKey = "console_enabled"
+
+// SecuritySwitchConfigKeys 是四个「安全开关」（v4.0.4）：开启要验证当前登录密码（开了 2FA 还要验证码），
+// 只能经 PUT /system/security-switches 修改；通用配置接口拦着不让改，恢复备份时也保留当前值。
+var SecuritySwitchConfigKeys = []string{
+	MCPEnabledConfigKey,
+	MCPAllowMutationsConfigKey,
+	MCPAllowExecConfigKey,
+	ConsoleEnabledConfigKey,
+}
+
+// IsSecuritySwitchConfigKey 判断一个配置键是不是安全开关。
+func IsSecuritySwitchConfigKey(key string) bool {
+	for _, item := range SecuritySwitchConfigKeys {
+		if item == key {
+			return true
+		}
+	}
+	return false
+}
 
 // 企业微信拉起任务（issue #145，v3.3.2）的两级开关，与上面 MCP 那两项一一对应：
 // 总开关关着时回调路由直接 403（连验签都不做），总开关开着但不允许触发执行时，
@@ -173,6 +198,8 @@ var registeredSystemConfigSpecs = finalizeSystemConfigSpecs([]systemConfigSpec{
 	// 系统命令行的单条命令超时。与依赖安装分开是因为语义不同：这里跑的是用户临时敲的命令，
 	// 挂死时没人会盯着，必须有个上限；下限给到 1 分钟（敲错命令时不用等）。
 	newIntConfig("console_timeout_minutes", "系统命令行超时(分钟)", "30", "系统命令行里单条命令的最长执行时间，超时会终止整个进程组", "tasks", 1, 720),
+	// 系统命令行总开关（v4.0.4）：默认关闭；只能经 PUT /system/security-switches 开启（要验证密码）。
+	newBoolConfig(ConsoleEnabledConfigKey, "启用系统命令行", "false", "开启后，管理员可以在「依赖管理 → 系统命令行」以面板进程的身份执行任意系统命令。开启需要验证当前登录密码", "tasks"),
 	newBoolConfig("auto_update_enabled", "静默更新", "false", "静默更新开关（每 24 小时自动检查并在有新版本时尝试更新）", "network"),
 	newTrimmedStringConfig("auto_update_last_checked_at", "上次检查更新时间", "", "上次自动检查更新时间", "network"),
 	newIntConfig("random_delay", "随机延迟最大秒数", "0", "任务执行前随机延迟最大秒数", "tasks", 0, 86400),
@@ -406,14 +433,22 @@ var registeredSystemConfigSpecs = finalizeSystemConfigSpecs([]systemConfigSpec{
 		MCPEnabledConfigKey,
 		"启用 MCP 服务",
 		"false",
-		"开启后，AI 客户端可以通过 POST /api/v1/mcp（HTTP）或容器内的 ddp mcp（stdio）连接面板，用开放 API 应用凭据（app_key / app_secret）或登录令牌鉴权；能访问哪些模块由应用的权限范围决定",
+		"开启后，AI 客户端可以通过 POST /api/v1/mcp（HTTP）或容器内的 ddp mcp（stdio）连接面板，只接受开放 API 应用凭据（app_key / app_secret 或应用令牌），且应用要单独勾选「MCP 接入」权限；能访问哪些模块由应用的权限范围决定",
 		"mcp",
 	),
 	newBoolConfig(
 		MCPAllowMutationsConfigKey,
-		"允许写入与执行工具",
+		"允许写入",
 		"false",
-		"开启后，AI 可以运行、停止、启用或禁用任务，增删改环境变量，保存与运行脚本，拉取订阅；关闭时只提供查询类工具。注意：应用拥有 scripts 权限就等于可以执行任意代码",
+		"开启后，AI 可以运行、停止、启用或禁用任务，增删改环境变量，增删改名脚本文件，拉取订阅；关闭时只提供查询类工具。保存与运行脚本、新建与修改任务和订阅这类能执行任意代码的工具，还要再开「允许执行代码类工具」",
+		"mcp",
+	),
+	// v4.0.4：执行档。依赖 mcp_allow_mutations，单独开它没有效果。
+	newBoolConfig(
+		MCPAllowExecConfigKey,
+		"允许执行代码类工具",
+		"false",
+		"开启后（需同时开启「允许写入」），AI 可以运行代码片段与脚本、保存与回滚脚本、新建与修改任务和订阅，也可以修改 NODE_OPTIONS、PATH 这类影响脚本运行方式的环境变量。这些都等于在面板上执行任意代码",
 		"mcp",
 	),
 	// 企业微信拉起任务（issue #145），两项都默认关闭，口径与上面 MCP 的两级开关完全一致：

@@ -21,6 +21,7 @@ import (
 
 	"daidai-panel/config"
 	"daidai-panel/database"
+	"daidai-panel/mcptools"
 	"daidai-panel/model"
 	"daidai-panel/testutil"
 
@@ -99,8 +100,8 @@ func (r *recordingDispatcher) Do(_ context.Context, method, path string, _ url.V
 	return http.StatusOK, []byte(`{}`), nil
 }
 
-// ddp mcp 的工具清单在启动时定下；面板上的两个开关要靠 mcpSwitchGuard 在每次调用前重读，
-// 才能对已经连着的进程立即生效：关掉 MCP 或关掉写入后再调，拿到的是错误，而不是继续写。
+// ddp mcp 的工具清单在启动时定下；面板上的三个开关与应用授权要靠 mcpSwitchGuard 在每次调用前重读，
+// 才能对已经连着的进程立即生效：关掉 MCP、写入或执行档，禁用应用或去掉它的 mcp 后再调，拿到的是错误，而不是继续写。
 func TestMCPSwitchGuardRechecksSwitchesBeforeEveryCall(t *testing.T) {
 	testutil.SetupTestEnv(t)
 	setSwitches := func(enabled, allowMutations bool) {
@@ -111,9 +112,14 @@ func TestMCPSwitchGuardRechecksSwitchesBeforeEveryCall(t *testing.T) {
 		if err := model.SetConfig(model.MCPAllowMutationsConfigKey, strconv.FormatBool(allowMutations)); err != nil {
 			t.Fatalf("set mcp_allow_mutations: %v", err)
 		}
+		// 执行档跟着写入档走，执行档单独关的情况在下面另测
+		if err := model.SetConfig(model.MCPAllowExecConfigKey, strconv.FormatBool(allowMutations)); err != nil {
+			t.Fatalf("set mcp_allow_exec: %v", err)
+		}
 	}
+	app := testutil.MustCreateOpenApp(t, "guard-app", "tasks,mcp")
 	inner := &recordingDispatcher{}
-	guard := &mcpSwitchGuard{inner: inner}
+	guard := &mcpSwitchGuard{inner: inner, appKey: app.AppKey}
 	ctx := context.Background()
 
 	setSwitches(true, true)
@@ -122,7 +128,7 @@ func TestMCPSwitchGuardRechecksSwitchesBeforeEveryCall(t *testing.T) {
 	}
 
 	setSwitches(true, false)
-	if _, _, err := guard.Do(ctx, http.MethodPut, "/tasks/1/run", nil, nil); err == nil || !strings.Contains(err.Error(), "写入与执行类工具已在面板关闭") {
+	if _, _, err := guard.Do(ctx, http.MethodPut, "/tasks/1/run", nil, nil); err == nil || !strings.Contains(err.Error(), "写入类工具已在面板关闭") {
 		t.Fatalf("关掉写入后，已在跑的进程再调写入应当报错，实际 %v", err)
 	}
 	if _, _, err := guard.Do(ctx, http.MethodGet, "/tasks", nil, nil); err != nil {
@@ -136,6 +142,101 @@ func TestMCPSwitchGuardRechecksSwitchesBeforeEveryCall(t *testing.T) {
 
 	if want := []string{"POST /scripts/run", "GET /tasks"}; !reflect.DeepEqual(inner.calls, want) {
 		t.Fatalf("被开关拦下的调用不应到达面板，实际 %v", inner.calls)
+	}
+}
+
+// v4.0.4：执行档单独关掉后，带执行档标记的调用（含 run_script 轮询日志的 GET）一律报错；
+// 应用被禁用或去掉 mcp 后，已在跑的进程再调也立即报错。
+func TestMCPSwitchGuardRechecksExecTierAndApp(t *testing.T) {
+	testutil.SetupTestEnv(t)
+	for key, value := range map[string]string{
+		model.MCPEnabledConfigKey: "true", model.MCPAllowMutationsConfigKey: "true", model.MCPAllowExecConfigKey: "false",
+	} {
+		if err := model.SetConfig(key, value); err != nil {
+			t.Fatalf("set %s: %v", key, err)
+		}
+	}
+	app := testutil.MustCreateOpenApp(t, "guard-exec-app", "tasks,mcp")
+	inner := &recordingDispatcher{}
+	guard := &mcpSwitchGuard{inner: inner, appKey: app.AppKey}
+	execCtx := mcptoolsExecContext(t)
+
+	if _, _, err := guard.Do(execCtx, http.MethodGet, "/scripts/run/x/logs", nil, nil); err == nil || !strings.Contains(err.Error(), "执行代码类工具已在面板关闭") {
+		t.Fatalf("执行档关着时执行类调用应当报错，实际 %v", err)
+	}
+	if _, _, err := guard.Do(context.Background(), http.MethodPut, "/tasks/1/run", nil, nil); err != nil {
+		t.Fatalf("写入档的调用不受执行档影响: %v", err)
+	}
+
+	if err := database.DB.Model(app).Update("scopes", "tasks").Error; err != nil {
+		t.Fatalf("update scopes: %v", err)
+	}
+	if _, _, err := guard.Do(context.Background(), http.MethodGet, "/tasks", nil, nil); err == nil || !strings.Contains(err.Error(), "未授权 MCP") {
+		t.Fatalf("去掉 mcp 后应当报错，实际 %v", err)
+	}
+	if err := database.DB.Model(app).Updates(map[string]any{"scopes": "tasks,mcp", "enabled": false}).Error; err != nil {
+		t.Fatalf("disable app: %v", err)
+	}
+	if _, _, err := guard.Do(context.Background(), http.MethodGet, "/tasks", nil, nil); err == nil || !strings.Contains(err.Error(), "已被禁用") {
+		t.Fatalf("禁用应用后应当报错，实际 %v", err)
+	}
+	if want := []string{"PUT /tasks/1/run"}; !reflect.DeepEqual(inner.calls, want) {
+		t.Fatalf("被拦下的调用不应到达面板，实际 %v", inner.calls)
+	}
+}
+
+// mcptoolsExecContext 借执行档工具拿到一个带执行档标记的 ctx（标记的 key 是 mcptools 包内私有类型）。
+func mcptoolsExecContext(t *testing.T) context.Context {
+	t.Helper()
+	var captured context.Context
+	server := mcptools.BuildServer(dispatcherFunc(func(ctx context.Context) {
+		if captured == nil {
+			captured = ctx
+		}
+	}), true, true)
+	serverTransport, clientTransport := mcp.NewInMemoryTransports()
+	serverSession, err := server.Connect(context.Background(), serverTransport, nil)
+	if err != nil {
+		t.Fatalf("server connect: %v", err)
+	}
+	client := mcp.NewClient(&mcp.Implementation{Name: "exec-ctx", Version: "1.0.0"}, nil)
+	session, err := client.Connect(context.Background(), clientTransport, nil)
+	if err != nil {
+		t.Fatalf("client connect: %v", err)
+	}
+	_, _ = session.CallTool(context.Background(), &mcp.CallToolParams{Name: "save_script", Arguments: map[string]any{"path": "a.js", "content": "1"}})
+	_ = session.Close()
+	_ = serverSession.Wait()
+	if captured == nil || !mcptools.IsExecCall(captured) {
+		t.Fatal("save_script 的调用应当带执行档标记")
+	}
+	return context.WithoutCancel(captured)
+}
+
+type dispatcherFunc func(ctx context.Context)
+
+func (f dispatcherFunc) Do(ctx context.Context, _, _ string, _ url.Values, _ any) (int, []byte, error) {
+	f(ctx)
+	return http.StatusOK, []byte(`{}`), nil
+}
+
+// v4.0.4：启动时应用必须存在、启用、显式含 mcp（* 不算），否则报错退出。
+func TestRunMCPRequiresMCPScopedApp(t *testing.T) {
+	testutil.SetupTestEnv(t)
+	clearMCPEnv(t)
+	if err := model.SetConfig(model.MCPEnabledConfigKey, "true"); err != nil {
+		t.Fatalf("enable mcp: %v", err)
+	}
+	allScope := testutil.MustCreateOpenApp(t, "stdio-all-scope", "*")
+	cases := map[string]string{
+		"no-such-app":   "应用不存在",
+		allScope.AppKey: "未授权 MCP",
+	}
+	for appKey, want := range cases {
+		err := runMCP(&cliRuntime{cfg: config.C}, []string{"--app-key", appKey, "--app-secret", "x", "--url", "http://127.0.0.1:1"})
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: 应当报 %q，实际 %v", appKey, want, err)
+		}
 	}
 }
 
@@ -156,6 +257,8 @@ func TestMCPStdioHelperProcess(t *testing.T) {
 	os.Stdout = protocolOut
 
 	code := 0
+	// v4.0.4：启动时要在库里查到这个应用，且显式勾了 mcp（secret 由假面板换令牌时校验）
+	testutil.MustCreateOpenApp(t, "stdio-app", "tasks,mcp")
 	if err := model.SetConfig(model.MCPEnabledConfigKey, "true"); err != nil {
 		fmt.Fprintln(os.Stderr, "enable mcp:", err)
 		code = 2

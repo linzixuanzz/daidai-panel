@@ -29,19 +29,22 @@ func TestBatchEnvActionRoutesEachAction(t *testing.T) {
 		{"disable", http.MethodPut, "/envs/batch/disable"},
 		{"delete", http.MethodDelete, "/envs/batch"},
 	}
-	for i, expect := range want {
+	for _, expect := range want {
 		result, text := callTool(t, session, "batch_env_action", map[string]any{"ids": []int{1, 2}, "action": expect.action})
 		if result.IsError {
 			t.Fatalf("%s 不应失败: %s", expect.action, text)
 		}
-		call := fake.recorded()[i]
+		// v4.0.4：enable 会先 GET /envs/export-all 查出名称（判断有没有影响运行时的变量），取最后一次调用。
+		calls := fake.recorded()
+		call := calls[len(calls)-1]
 		if call.method != expect.method || call.path != expect.path || !reflect.DeepEqual(call.body, map[string]any{"ids": []int64{1, 2}}) {
 			t.Errorf("%s 应当以 %s %s 转发 ids，实际 %s %s %#v", expect.action, expect.method, expect.path, call.method, call.path, call.body)
 		}
 	}
 }
 
-func TestExportEnvsMasksSensitiveValues(t *testing.T) {
+// v4.0.4（R3）：导出同样一律遮蔽，不再按名字判断。
+func TestExportEnvsMasksAllValues(t *testing.T) {
 	fake := &fakeDispatcher{respond: okResponder(map[string]any{"data": []any{
 		map[string]any{"name": "JD_COOKIE", "value": "pt_key=abcdef;pt_pin=zz;", "remarks": "账号1", "group": "京东", "groups": []any{"京东"}, "enabled": true},
 		map[string]any{"name": "PLAIN_SETTING", "value": "hello", "remarks": "", "group": "", "groups": []any{}, "enabled": true},
@@ -57,20 +60,20 @@ func TestExportEnvsMasksSensitiveValues(t *testing.T) {
 	if call.method != http.MethodGet || call.path != "/envs/export-all" || call.query.Get("ids") != "3,1" {
 		t.Fatalf("应当以 ids 查询 GET /envs/export-all，实际 %s %s %v", call.method, call.path, call.query)
 	}
-	if strings.Contains(text, "abcdef") {
-		t.Fatalf("导出同样不能泄露敏感变量的明文: %s", text)
+	if strings.Contains(text, "abcdef") || strings.Contains(text, "hello") {
+		t.Fatalf("导出同样不能泄露任何变量的明文: %s", text)
 	}
 	out := decodeObject(t, text)
 	envs, _ := out["envs"].([]any)
-	if out["total"] != float64(2) || len(envs) != 2 || out["note"] == nil {
+	if out["total"] != float64(2) || len(envs) != 2 || out["note"] != envMaskedHint {
 		t.Fatalf("enabled_only 应当滤掉禁用变量，并注明有值被遮蔽，实际 %s", text)
 	}
 	cookie, plain := envs[0].(map[string]any), envs[1].(map[string]any)
 	if cookie["value"] != "pt_******zz;" || cookie["value_masked"] != true || cookie["remarks"] != "账号1" || cookie["groups"] != nil {
 		t.Errorf("敏感变量应当遮蔽并保留导入需要的字段: %v", cookie)
 	}
-	if plain["value"] != "hello" || plain["value_masked"] != nil {
-		t.Errorf("普通变量应当原样导出: %v", plain)
+	if plain["value"] != "********" || plain["value_masked"] != true {
+		t.Errorf("普通变量也要遮蔽: %v", plain)
 	}
 
 	if result, _ := callTool(t, session, "export_envs", map[string]any{"ids": []int{0}}); !result.IsError {
@@ -93,6 +96,8 @@ func TestImportEnvsValidatesBeforeCalling(t *testing.T) {
 		// 把 export_envs 的遮蔽值原样导回去，会用星号覆盖真实凭据。
 		{"envs": []map[string]any{{"name": "JD_COOKIE", "value": "pt_******zz;"}}},
 		{"envs": []map[string]any{{"name": "BARK_KEY", "value": "********"}}},
+		// v4.0.4 起所有输出都是遮蔽值：名字不像凭据的变量导回遮蔽值同样要拦。
+		{"envs": []map[string]any{{"name": "STARS", "value": "********"}}},
 	} {
 		if result, text := callTool(t, session, "import_envs", args); !result.IsError {
 			t.Errorf("参数 %v 应当报错，实际 %s", args, text)
@@ -105,8 +110,6 @@ func TestImportEnvsValidatesBeforeCalling(t *testing.T) {
 	result, text := callTool(t, session, "import_envs", map[string]any{"envs": []map[string]any{
 		{"name": " PLAIN ", "value": "1", "group": "g"},
 		{"name": "API_TOKEN", "value": "tok-1234567890", "remarks": "r", "enabled": false},
-		// 非敏感变量的值恰好是星号不受影响：它从来不会被遮蔽。
-		{"name": "STARS", "value": "********"},
 	}})
 	if result.IsError {
 		t.Fatalf("import_envs 不应失败: %s", text)
@@ -115,7 +118,6 @@ func TestImportEnvsValidatesBeforeCalling(t *testing.T) {
 	want := map[string]any{"mode": "merge", "envs": []map[string]any{
 		{"name": "PLAIN", "value": "1", "remarks": "", "group": "g"},
 		{"name": "API_TOKEN", "value": "tok-1234567890", "remarks": "r", "enabled": false},
-		{"name": "STARS", "value": "********", "remarks": ""},
 	}}
 	if call.method != http.MethodPost || call.path != "/envs/import" || !reflect.DeepEqual(call.body, want) {
 		t.Fatalf("应当以 POST /envs/import 转发（mode 默认 merge），实际 %s %s %#v", call.method, call.path, call.body)

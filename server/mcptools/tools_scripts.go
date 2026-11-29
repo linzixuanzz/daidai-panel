@@ -43,12 +43,17 @@ func (t *toolset) registerScriptWriteTools(s *mcp.Server) {
 	addWriteTool(s, "batch_delete_scripts", "批量删除脚本",
 		"一次删除多个文件或目录（最多 100 项），不可恢复。逐项执行，某一项失败不影响其它项，结果里列出失败的路径。"+scriptPathRulesHint,
 		writeHints{destructive: true, idempotent: true}, t.batchDeleteScripts)
-	addWriteTool(s, "run_code", "执行代码片段",
+
+	// 执行代码档（v4.0.4）：只有 mcp_allow_mutations 与 mcp_allow_exec 同时开启才注册。
+	if !t.allowExec {
+		return
+	}
+	addExecTool(s, "run_code", "执行代码片段",
 		"直接执行一段代码并等待输出（最多约 50 秒），不需要先保存成脚本文件，适合 ls、md5sum、git status 这类一次性命令。"+
 			"language 可选 shell（或 bash）、python、javascript、node、typescript、go。工作目录是一个临时目录而不是脚本目录，"+
 			"脚本目录的绝对路径在环境变量 DAIDAI_SCRIPTS_DIR 里。到时仍在运行会返回 run_id，用 run_script 传同一个 run_id 可继续取输出或停止。代码以面板的权限执行。",
 		writeHints{destructive: true, openWorld: true}, t.runCode)
-	addWriteTool(s, "rollback_script", "回滚脚本版本",
+	addExecTool(s, "rollback_script", "回滚脚本版本",
 		"把脚本内容恢复成某个历史版本（id 来自 list_script_versions），当前内容被覆盖；回滚本身也会记一个新版本，可以再回滚回来。",
 		writeHints{destructive: true, idempotent: true}, t.rollbackScript)
 }

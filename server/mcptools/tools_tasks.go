@@ -14,19 +14,24 @@ import (
 // 批量设置通知开关（#149）：对应 PUT /tasks/batch/notify。
 // 运行、停止、启停与 PUT /tasks/batch 那组批量操作仍在 tools_write.go。
 func (t *toolset) registerTaskWriteTools(s *mcp.Server) {
-	addWriteTool(s, "create_task", "新建任务",
-		"新建一个任务，建好即启用：task_type 为 cron（默认）时按 cron_expression 定时运行。command 与面板任务的「命令」一样，例如 task demo/sign.py。"+
-			"注意 command 会以面板的权限执行，新建后可用 run_task 立即运行一次。",
-		writeHints{}, t.createTask)
-	addWriteTool(s, "update_task", "修改任务",
-		"按 ID 修改任务配置，只改传入的字段（名称、命令、定时规则、类型、超时、标签等），原值被覆盖。脚本改名或移动后，可以用它同步任务的 command。"+
-			"不改可用环境变量范围（只能在网页或 APP 里设置）。",
-		writeHints{destructive: true, idempotent: true}, t.updateTask)
 	// 会覆盖已有的开关设置，按 quality-guidelines「会覆盖已有数据的也算破坏性」标 destructive。
 	addWriteTool(s, "batch_set_task_notify", "批量设置任务通知",
 		"批量打开或关闭任务的失败 / 成功 / 终止通知，只改传入的开关，不改任务绑定的通知渠道（没绑渠道的任务发到「默认推送」渠道）。"+
 			"用 ids 指定任务，或 all: true 改全部任务（此时忽略 ids）。已经在排队的那一次执行仍用旧设置，下一次执行生效。",
 		writeHints{destructive: true, idempotent: true}, t.batchSetTaskNotify)
+
+	// 执行代码档（v4.0.4）：只有 mcp_allow_mutations 与 mcp_allow_exec 同时开启才注册。
+	if !t.allowExec {
+		return
+	}
+	addExecTool(s, "create_task", "新建任务",
+		"新建一个任务，建好即启用：task_type 为 cron（默认）时按 cron_expression 定时运行。command 与面板任务的「命令」一样，例如 task demo/sign.py。"+
+			"注意 command 会以面板的权限执行，新建后可用 run_task 立即运行一次。",
+		writeHints{}, t.createTask)
+	addExecTool(s, "update_task", "修改任务",
+		"按 ID 修改任务配置，只改传入的字段（名称、命令、定时规则、类型、超时、标签等），原值被覆盖。脚本改名或移动后，可以用它同步任务的 command。"+
+			"不改可用环境变量范围（只能在网页或 APP 里设置）。",
+		writeHints{destructive: true, idempotent: true}, t.updateTask)
 }
 
 // taskFields 是新建与修改共用的可选字段。指针为 nil、切片为 nil 表示没传：

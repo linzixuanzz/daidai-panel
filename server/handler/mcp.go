@@ -13,8 +13,8 @@ import (
 
 // MCPHandler 是内置 MCP 服务（issue #128）的 HTTP 入口：POST /api/v1/mcp（Streamable HTTP）。
 //
-// 一次请求的处理顺序：总开关 mcp_enabled → 鉴权（mcp_auth.go）→ 按 mcp_allow_mutations 现建一个
-// MCP Server → 交给官方 SDK 处理 JSON-RPC。工具调用不走 service，而是经 engineDispatcher
+// 一次请求的处理顺序：总开关 mcp_enabled → 鉴权（mcp_auth.go，只认显式勾了 mcp 的开放 API 应用）→
+// 按 mcp_allow_mutations / mcp_allow_exec 现建一个 MCP Server → 交给官方 SDK 处理 JSON-RPC。工具调用不走 service，而是经 engineDispatcher
 // 在进程内回放到面板自己的 /api/v1 接口（mcp_dispatch.go），scope 校验、限流、调用审计全部照旧生效。
 //
 // Origin 校验不在这里重写：router.Setup 在所有路由之前挂了全局 CORS 中间件，
@@ -48,10 +48,11 @@ func (h *MCPHandler) Serve(c *gin.Context) {
 		return
 	}
 
-	// 两个开关都是每次请求现读，管理员在设置页改完立即生效，不需要重启。
+	// 三个开关都是每次请求现读，管理员在设置页改完立即生效，不需要重启。
 	server := mcptools.BuildServer(
 		newEngineDispatcher(h.engine, c.Request, authorization),
 		model.GetRegisteredConfigBool(model.MCPAllowMutationsConfigKey),
+		model.GetRegisteredConfigBool(model.MCPAllowExecConfigKey),
 	)
 	sdkHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{
 		// 无状态：每个 POST 自带完整上下文，不维护会话。

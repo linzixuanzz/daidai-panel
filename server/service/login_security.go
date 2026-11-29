@@ -441,13 +441,17 @@ const (
 	AuditSystemRestart      = "system.restart"
 	AuditSystemStop         = "system.stop"
 	AuditProcessKill        = "process.kill"
+	// v4.0.4：MCP 三个开关与系统命令行开关（PUT /system/security-switches），每项变化记一条
+	AuditSecuritySwitchUpdate = "security_switch.update"
 )
 
-// 审计字段的长度上限（按字符数），与 security_audits 表的列宽一致。
-// 应用名、配置键列表、命令这类内容长度不可控，超长就截断，宁可少记几个字也不能让写入失败。
+// 审计字段的长度上限（按字符数）。应用名、配置键列表这类内容长度不可控，超长就截断，宁可少记几个字也不能让写入失败。
+// detail 在 v4.0.4 从 512 放宽到 8192：系统命令行要在审计里记完整命令（2026-11-29 事故里只留了前 200 字，
+// 长命令后半截干了什么无从查起），命令本身上限 8192 字节（maxConsoleCommandBytes），按字符数不会超过它。
+// security_audits.detail 在 SQLite 里是 TEXT 语义，模型上的 size:512 不限制实际长度。
 const (
 	auditUsernameMaxRunes = 64
-	auditDetailMaxRunes   = 512
+	auditDetailMaxRunes   = 8192
 )
 
 // RecordSecurityAudit 写一条安全审计。调用方在敏感操作「成功之后」调用；

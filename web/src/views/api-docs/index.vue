@@ -118,9 +118,10 @@ function handleCopy(text: string, key: string) {
   }
 }
 
-// 鉴权提示条样式：jwt=Bearer 鉴权，ticket=只认 URL 票据（原始日志直传下载），其余按无需鉴权。
+// 鉴权提示条样式：jwt=Bearer 鉴权，open_api=只认开放 API 应用凭据（MCP，与 jwt 同色），
+// ticket=只认 URL 票据（原始日志直传下载），其余按无需鉴权。
 function authBannerClass(auth?: ApiEndpoint['auth']) {
-  if (auth === 'jwt') return 'auth-jwt'
+  if (auth === 'jwt' || auth === 'open_api') return 'auth-jwt'
   if (auth === 'ticket') return 'auth-ticket'
   return 'auth-none'
 }
@@ -237,11 +238,17 @@ function methodClass(method: string) {
           <p class="api-description">{{ currentEndpoint.description }}</p>
 
           <div class="auth-banner" :class="authBannerClass(currentEndpoint.auth)">
-            <el-icon v-if="currentEndpoint.auth === 'jwt'"><Lock /></el-icon>
+            <el-icon v-if="currentEndpoint.auth === 'jwt' || currentEndpoint.auth === 'open_api'"><Lock /></el-icon>
             <el-icon v-else-if="currentEndpoint.auth === 'ticket'"><Key /></el-icon>
             <el-icon v-else><Unlock /></el-icon>
             <span v-if="currentEndpoint.auth === 'jwt'">
               使用 JWT Token 鉴权，请在请求头中添加 <code>Authorization: Bearer &lt;TOKEN&gt;</code>
+            </span>
+            <!-- v4.0.4：MCP 只认开放 API 应用，登录令牌会被 403，不能套用上面那句 JWT 的提示 -->
+            <span v-else-if="currentEndpoint.auth === 'open_api'">
+              只接受开放 API 应用凭据：<code>Authorization: Basic base64(app_key:app_secret)</code>，
+              或 <code>Authorization: Bearer &lt;应用令牌&gt;</code>（POST /api/open-api/token 换来的）；
+              应用要勾选「MCP 接入」权限。网页 / APP 的登录令牌不可用
             </span>
             <span v-else-if="currentEndpoint.auth === 'ticket'">
               票据鉴权：本接口不走 JWT，只认 URL 上的 <code>?ticket=</code>（先调同路径的 <code>-ticket</code> 接口换票）。

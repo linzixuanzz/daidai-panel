@@ -297,9 +297,10 @@ func TestRVAdminRevokeKillsRefreshedAccess(t *testing.T) {
 	if err := model.SetConfig(model.MCPEnabledConfigKey, "true"); err != nil {
 		t.Fatalf("enable mcp: %v", err)
 	}
-	// 撤销前 A2 要能过 MCP 的 Bearer 鉴权，后面的 401 才说明问题
-	if code := env.mcp(a2); code != http.StatusOK {
-		t.Fatalf("A2 on MCP before revoke = %d, want 200", code)
+	// v4.0.4 起 MCP 不接受登录令牌：撤销前 A2 通过了验签与撤销判定、卡在「不是应用令牌」上回 403；
+	// 撤销后变成 401，才说明 MCP 的 Bearer 鉴权先做了与 JWTAuth 同一个撤销判定。
+	if code := env.mcp(a2); code != http.StatusForbidden {
+		t.Fatalf("A2 on MCP before revoke = %d, want 403", code)
 	}
 
 	session := env.sessionOf(target.ID)

@@ -36,7 +36,8 @@ func (t *toolset) registerReadTools(s *mcp.Server) {
 		"按执行记录 ID 查看日志正文；过长时只保留末尾。",
 		t.getLog)
 	addReadTool(s, "list_envs", "查询环境变量",
-		"分页查询环境变量。名称像凭据的变量（含 TOKEN、SECRET、PASSWORD、COOKIE 等，或以 _KEY、_PWD、_CK 等结尾）的值会被遮蔽，并带 value_masked: true。"+
+		"分页查询环境变量。MCP 不返回环境变量明文：所有变量的值一律遮蔽，并带 value_masked: true，需要明文请在面板网页端查看。"+
+			"keyword 只匹配名称、备注与分组，不匹配值。"+
 			"每条带 important：用户标为「重要」的变量，删除或替换导入前务必先向用户确认。",
 		t.listEnvs)
 	addReadTool(s, "list_scripts", "查询脚本文件",
@@ -356,7 +357,7 @@ func formatLogDetail(result map[string]any) map[string]any {
 // ---- 环境变量 ----------------------------------------------------------------
 
 type listEnvsInput struct {
-	Keyword  string `json:"keyword,omitempty" jsonschema:"按变量名、备注、分组或值模糊搜索（敏感变量只按名称、备注、分组匹配）"`
+	Keyword  string `json:"keyword,omitempty" jsonschema:"按变量名、备注或分组模糊搜索，不按值匹配"`
 	Group    string `json:"group,omitempty" jsonschema:"按分组筛选"`
 	Enabled  *bool  `json:"enabled,omitempty" jsonschema:"只看启用（true）或禁用（false）的变量"`
 	Page     int    `json:"page,omitempty" jsonschema:"页码，从 1 开始，默认 1"`
@@ -384,14 +385,17 @@ func (t *toolset) listEnvs(ctx context.Context, in listEnvsInput) (any, error) {
 		for _, item := range items {
 			slim = append(slim, slimEnv(item))
 		}
-		return paginated(result, slim), nil
+		out := paginated(result, slim)
+		// 每次都带上遮蔽说明，AI 不会把遮蔽值当成真实值去用。
+		out["value_note"] = envMaskedHint
+		return out, nil
 	}
 
 	// 关键词不交给面板：面板的 keyword 同时匹配变量值。遮蔽了值、却让面板按值筛，
 	// 那么「这一行在不在」「total 是几」「翻页落在哪」都会告诉 AI 某个凭据里含不含这段字符，
 	// 拿关键词一段段试就能拼出凭据（只把命中的行藏起来也没用，条数和分页照样漏）。
-	// 所以取全量（all=1，只带分组 / 启用筛选）在本地筛：敏感变量只认名称、备注、分组命中，
-	// 普通变量照旧也按值匹配；分页与 total 在本地算，输出与敏感变量的值完全无关。
+	// 所以取全量（all=1，只带分组 / 启用筛选）在本地筛：只认名称、备注、分组命中（v4.0.4 起所有值都遮蔽，
+	// 也就一律不按值匹配）；分页与 total 在本地算，输出与变量的值完全无关。
 	query.Set("all", "1")
 	result, err := t.call(ctx, http.MethodGet, "/envs", query, nil)
 	if err != nil {
@@ -427,7 +431,7 @@ func (t *toolset) listEnvs(ctx context.Context, in listEnvsInput) (any, error) {
 		slim = append(slim, slimEnv(item))
 	}
 
-	out := map[string]any{"items": slim, "total": len(matched), "page": page, "page_size": pageSize}
+	out := map[string]any{"items": slim, "total": len(matched), "page": page, "page_size": pageSize, "value_note": envMaskedHint}
 	// 面板取全量有 5000 条的硬上限；这里的 total 只受分组 / 启用筛选影响，与变量值无关。
 	if total, ok := numberValue(result["total"]); ok && int(total) > len(items) {
 		out["note"] = fmt.Sprintf("变量共 %d 条，关键词搜索只覆盖了前 %d 条", int(total), len(items))
@@ -435,30 +439,25 @@ func (t *toolset) listEnvs(ctx context.Context, in listEnvsInput) (any, error) {
 	return out, nil
 }
 
-// envMatchesKeyword 不区分大小写地匹配名称、备注、分组；只有非敏感变量才按值匹配。
+// envMatchesKeyword 不区分大小写地匹配名称、备注、分组；不按值匹配（值一律遮蔽，按值筛会泄露内容）。
 func envMatchesKeyword(item map[string]any, lowerKeyword string) bool {
 	for _, key := range []string{"name", "remarks", "group"} {
 		if strings.Contains(strings.ToLower(stringValue(item[key])), lowerKeyword) {
 			return true
 		}
 	}
-	if IsSensitiveEnvName(stringValue(item["name"])) {
-		return false
-	}
-	return strings.Contains(strings.ToLower(stringValue(item["value"])), lowerKeyword)
+	return false
 }
 
-// slimEnv 输出环境变量的精简字段，敏感变量的值一律遮蔽（增删改的返回值也走这里）。
+// envMaskedHint 是 MCP 输出里环境变量值被遮蔽时的统一提示（v4.0.4）。
+const envMaskedHint = "MCP 不返回环境变量明文，需要明文请在面板网页端查看"
+
+// slimEnv 输出环境变量的精简字段，值一律遮蔽（v4.0.4 起不再按名字判断；增删改的返回值也走这里）。
 // important 是「重要」标记（APP #16）：只提醒 AI 删除前先问用户，面板本身不拦删除。
 func slimEnv(item map[string]any) map[string]any {
 	out := pickFields(item, "id", "name", "remarks", "enabled", "group", "important", "updated_at")
-	value := stringValue(item["value"])
-	if IsSensitiveEnvName(stringValue(item["name"])) {
-		out["value"] = MaskEnvValue(value)
-		out["value_masked"] = true
-	} else {
-		out["value"] = value
-	}
+	out["value"] = MaskEnvValue(stringValue(item["value"]))
+	out["value_masked"] = true
 	return out
 }
 

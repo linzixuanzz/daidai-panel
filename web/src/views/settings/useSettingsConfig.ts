@@ -1,5 +1,11 @@
 import { computed, onScopeDispose, ref } from 'vue'
-import { configApi, type SystemConfigMap } from '@/api/system'
+import {
+  configApi,
+  securitySwitchApi,
+  type SecuritySwitchState,
+  type SecuritySwitchUpdate,
+  type SystemConfigMap
+} from '@/api/system'
 import { ElMessage } from 'element-plus'
 import {
   applyPanelAppearance,
@@ -99,13 +105,17 @@ export async function compressLogBackgroundImage(file: File) {
 }
 
 /**
- * 「MCP 服务」卡片（components/McpConfigCard.vue）的两个开关，
- * 对应服务端注册项 mcp_enabled / mcp_allow_mutations，默认都关。
- * 并进 configForm 之后，这两个键按差集规则自动从兜底区（ExtraConfigCard）消失。
+ * 「MCP 服务」卡片（components/McpConfigCard.vue）的三个开关，
+ * 对应服务端注册项 mcp_enabled / mcp_allow_mutations / mcp_allow_exec（v4.0.4 新增执行档），默认都关。
+ * 并进 configForm 之后，这几个键按差集规则自动从兜底区（ExtraConfigCard）消失。
+ *
+ * v4.0.4 起它们是「安全开关」：不再走 saveConfigKeys（通用配置接口改它们会被 400），
+ * 只能经 saveSecuritySwitches → PUT /system/security-switches 保存，打开时要验证密码。
  */
 export interface McpConfigFields {
   mcp_enabled: boolean
   mcp_allow_mutations: boolean
+  mcp_allow_exec: boolean
 }
 
 /**
@@ -141,6 +151,7 @@ export function useSettingsConfig() {
     random_delay_extensions: '',
     auto_install_deps: true,
     console_timeout_minutes: 30,
+    console_enabled: false,
     dependency_install_timeout_minutes: 20,
     detect_silent_exit: true,
     cleanup_leftover_processes: true,
@@ -186,6 +197,7 @@ export function useSettingsConfig() {
     max_app_sessions: 1,
     mcp_enabled: false,
     mcp_allow_mutations: false,
+    mcp_allow_exec: false,
     wecom_trigger_enabled: false,
     wecom_trigger_allow_run: false
   })
@@ -283,6 +295,8 @@ export function useSettingsConfig() {
         random_delay_extensions: readConfigString(cfgs, 'random_delay_extensions', ''),
         auto_install_deps: readConfigBool(cfgs, 'auto_install_deps', true),
         console_timeout_minutes: readConfigNumber(cfgs, 'console_timeout_minutes', 30),
+        // v4.0.4 安全开关，默认关；读不到（老服务端没有这个键）时也按关显示
+        console_enabled: readConfigBool(cfgs, 'console_enabled', false),
         dependency_install_timeout_minutes: readConfigNumber(cfgs, 'dependency_install_timeout_minutes', 20),
         detect_silent_exit: readConfigBool(cfgs, 'detect_silent_exit', true),
         // 兜底值与服务端注册默认值一致（开），读不到时不会把它误显示成关
@@ -330,6 +344,7 @@ export function useSettingsConfig() {
         max_app_sessions: readConfigNumber(cfgs, 'max_app_sessions', 1),
         mcp_enabled: readConfigBool(cfgs, 'mcp_enabled', false),
         mcp_allow_mutations: readConfigBool(cfgs, 'mcp_allow_mutations', false),
+        mcp_allow_exec: readConfigBool(cfgs, 'mcp_allow_exec', false),
         wecom_trigger_enabled: readConfigBool(cfgs, 'wecom_trigger_enabled', false),
         wecom_trigger_allow_run: readConfigBool(cfgs, 'wecom_trigger_allow_run', false)
       }
@@ -553,8 +568,24 @@ export function useSettingsConfig() {
     void saveConfigKeys(['max_web_sessions', 'max_app_sessions'])
   }
 
-  function handleSaveMcpConfig() {
-    void saveConfigKeys(['mcp_enabled', 'mcp_allow_mutations'])
+  // v4.0.4 安全开关（MCP 三项 + 系统命令行）的唯一保存出口。
+  // 调用方（MCP 卡、任务运行卡）自己处理报错：打开时走验证框，框里要按错误码决定补验证码还是清空输入，
+  // 所以这里失败直接把异常抛出去，不在这里弹提示，免得同一个错误弹两次。
+  async function saveSecuritySwitches(payload: SecuritySwitchUpdate): Promise<SecuritySwitchState> {
+    const res = await securitySwitchApi.update(payload)
+    const state = res.data
+    // 以服务端返回的最终状态为准：关父开关时子开关会被服务端一并关掉，前端不自己推算
+    const keys: (keyof SecuritySwitchState)[] = ['mcp_enabled', 'mcp_allow_mutations', 'mcp_allow_exec', 'console_enabled']
+    for (const key of keys) {
+      if (typeof state?.[key] !== 'boolean') continue
+      configForm.value[key] = state[key]
+      // 比较基准同步更新，免得兜底区或别的保存按钮拿着旧值当基准
+      const value = state[key] ? 'true' : 'false'
+      const entry = rawConfigs.value[key]
+      if (entry) entry.value = value
+      else rawConfigs.value[key] = { value }
+    }
+    return state
   }
 
   function handleSaveWecomTriggerConfig() {
@@ -610,7 +641,7 @@ export function useSettingsConfig() {
     handleSaveProxy,
     handleSaveCaptcha,
     handleSaveSessionConfig,
-    handleSaveMcpConfig,
+    saveSecuritySwitches,
     handleSaveWecomTriggerConfig,
     handleSaveBackupSchedule
   }

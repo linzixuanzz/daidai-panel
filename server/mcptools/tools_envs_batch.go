@@ -19,7 +19,7 @@ import (
 func (t *toolset) registerEnvBatchReadTools(s *mcp.Server) {
 	addReadTool(s, "export_envs", "导出环境变量",
 		"不分页导出环境变量（名称、值、备注、分组、启用状态、是否重要），格式与 import_envs 的 envs 参数一致。"+
-			"名称像凭据的变量值会被遮蔽（带 value_masked: true），遮蔽后的值不能再拿去导入。变量很多时输出可能超过 64KB 被截断，可用 ids 分批导出。",
+			"MCP 不返回环境变量明文：所有变量的值一律遮蔽（带 value_masked: true），需要明文请在面板网页端查看；遮蔽后的值不能再拿去导入。变量很多时输出可能超过 64KB 被截断，可用 ids 分批导出。",
 		t.exportEnvs)
 }
 
@@ -31,6 +31,7 @@ func (t *toolset) registerEnvBatchWriteTools(s *mcp.Server) {
 		"批量导入环境变量。mode=merge（默认）：名称与备注都相同的已有变量会被覆盖值、分组与启用状态，其余新增；"+
 			"mode=merge_value：名称与值都相同的视为同一条，更新其备注（给了才写）、分组与启用状态，其余新增；"+
 			"mode=replace：先删除面板上的全部环境变量再导入，原有变量不可恢复。导入前会先检查变量名格式，并拒绝 export_envs / list_envs 输出的遮蔽值。"+
+			"NODE_OPTIONS、PATH、LD_*、GIT_* 这类影响脚本运行方式的变量，需要管理员开启「允许执行代码类工具」才能导入。"+
 			"条目可带 important：merge 只会把已有变量标为重要、不会取消标记；replace 会连重要变量一起删除。",
 		writeHints{destructive: true}, t.importEnvs)
 }
@@ -60,26 +61,20 @@ func (t *toolset) exportEnvs(ctx context.Context, in exportEnvsInput) (any, erro
 	}
 
 	envs := make([]map[string]any, 0)
-	masked := 0
 	for _, item := range itemsOf(result) {
 		if enabled, _ := item["enabled"].(bool); in.EnabledOnly && !enabled {
 			continue
 		}
-		// 与 list_envs 同一套遮蔽：导出同样是 MCP 的输出，凭据不能因为换了个工具就进了 AI 的上下文。
+		// 与 list_envs 同一套遮蔽（v4.0.4 起一律遮蔽）：2026-11-29 事故里只读模式下的 export_envs
+		// 一次导出了全部 727 条，按名字猜的规则漏掉了大部分凭据。
 		out := pickFields(item, "name", "remarks", "group", "enabled", "important")
-		value := stringValue(item["value"])
-		if IsSensitiveEnvName(stringValue(item["name"])) {
-			out["value"] = MaskEnvValue(value)
-			out["value_masked"] = true
-			masked++
-		} else {
-			out["value"] = value
-		}
+		out["value"] = MaskEnvValue(stringValue(item["value"]))
+		out["value_masked"] = true
 		envs = append(envs, out)
 	}
 	out := map[string]any{"total": len(envs), "envs": envs}
-	if masked > 0 {
-		out["note"] = fmt.Sprintf("%d 个名称像凭据的变量值已遮蔽，需要明文请在面板网页端导出", masked)
+	if len(envs) > 0 {
+		out["note"] = envMaskedHint
 	}
 	return out, nil
 }
@@ -132,8 +127,25 @@ func (t *toolset) batchEnvAction(ctx context.Context, in batchEnvActionInput) (a
 	if len(in.IDs) == 0 || len(in.IDs) > maxBatchEnvIDs {
 		return nil, fmt.Errorf("ids 需要 1 到 %d 个环境变量 ID", maxBatchEnvIDs)
 	}
+	ids := make([]string, 0, len(in.IDs))
 	for _, id := range in.IDs {
 		if err := requireID("ids 中的变量 ID", id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, strconv.FormatInt(id, 10))
+	}
+	// 启用一条禁用着的 NODE_OPTIONS 也是在改运行时（v4.0.4）：先查出这些 ID 的名称再过闸。
+	// 禁用与删除只会让变量失效，不需要执行档。
+	if action == "enable" {
+		listed, err := t.call(ctx, http.MethodGet, "/envs/export-all", url.Values{"ids": {strings.Join(ids, ",")}}, nil)
+		if err != nil {
+			return nil, err
+		}
+		names := make([]string, 0, len(in.IDs))
+		for _, item := range itemsOf(listed) {
+			names = append(names, stringValue(item["name"]))
+		}
+		if ctx, err = t.guardRuntimeEnvNames(ctx, names...); err != nil {
 			return nil, err
 		}
 	}
@@ -156,13 +168,24 @@ func (t *toolset) importEnvs(ctx context.Context, in importEnvsInput) (any, erro
 		return nil, fmt.Errorf("envs 需要 1 到 %d 条", maxImportEnvRows)
 	}
 
+	names := make([]string, 0, len(in.Envs))
+	for _, env := range in.Envs {
+		names = append(names, env.Name)
+	}
+	// 导入会创建或覆盖这些变量，影响运行时的变量名同样要过闸（v4.0.4）。
+	ctx, err := t.guardRuntimeEnvNames(ctx, names...)
+	if err != nil {
+		return nil, err
+	}
+
 	items := make([]map[string]any, 0, len(in.Envs))
 	for i, env := range in.Envs {
 		name := strings.TrimSpace(env.Name)
 		if !importEnvNamePattern.MatchString(name) {
 			return nil, fmt.Errorf("第 %d 条的变量名 %q 格式无效（只能用字母、数字、下划线，不能以数字开头），没有导入任何变量", i+1, env.Name)
 		}
-		if IsSensitiveEnvName(name) && looksLikeMaskedEnvValue(env.Value) {
+		// v4.0.4 起所有输出都是遮蔽值，所以不再只看「名称像凭据」的变量。
+		if looksLikeMaskedEnvValue(env.Value) {
 			return nil, fmt.Errorf("第 %d 条 %s 的值像是 export_envs / list_envs 输出的遮蔽值，导入会把真实凭据覆盖掉，没有导入任何变量", i+1, name)
 		}
 		item := map[string]any{"name": name, "value": env.Value, "remarks": env.Remarks}

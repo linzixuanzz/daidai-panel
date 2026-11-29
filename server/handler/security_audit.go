@@ -3,7 +3,6 @@ package handler
 import (
 	"fmt"
 	"strings"
-	"unicode/utf8"
 
 	"daidai-panel/database"
 	"daidai-panel/middleware"
@@ -44,15 +43,4 @@ func auditActor(c *gin.Context) (*uint, string) {
 func recordAudit(c *gin.Context, action, detail string) {
 	userID, username := auditActor(c)
 	service.RecordSecurityAudit(userID, username, action, detail, middleware.ResolveClientIP(c))
-}
-
-// auditConsoleCommandMaxRunes：审计里只留命令的前 200 个字符。
-// 命令可能很长、还可能带着口令之类的参数，全文进审计表既占地方又扩大泄露面；前 200 字足够看出干了什么。
-const auditConsoleCommandMaxRunes = 200
-
-func truncateAuditCommand(command string) string {
-	if utf8.RuneCountInString(command) <= auditConsoleCommandMaxRunes {
-		return command
-	}
-	return string([]rune(command)[:auditConsoleCommandMaxRunes]) + "…"
 }

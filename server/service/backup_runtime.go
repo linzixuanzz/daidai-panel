@@ -1043,12 +1043,14 @@ func shouldSkipRestoredSystemConfigKey(key string) bool {
 		"auto_update_last_failure_at":
 		return true
 	default:
-		return false
+		// v4.0.4：四个安全开关（MCP 三项 + 系统命令行）保留当前值，不从备份里覆盖：
+		// 否则拿一份「开着 MCP / 命令行」的旧备份一恢复，就绕过了开启时的密码验证。
+		return model.IsSecuritySwitchConfigKey(strings.TrimSpace(key))
 	}
 }
 
 func protectedRuntimeSystemConfigKeys() []string {
-	return []string{
+	keys := []string{
 		"auto_update_last_checked_at",
 		"auto_update_pending_version",
 		"auto_update_pending_started_at",
@@ -1059,6 +1061,8 @@ func protectedRuntimeSystemConfigKeys() []string {
 		"auto_update_last_failure",
 		"auto_update_last_failure_at",
 	}
+	// v4.0.4：安全开关恢复前快照、恢复后写回（勾了「配置」时 system_configs 整表会被清空，见 shouldSkipRestoredSystemConfigKey）。
+	return append(keys, model.SecuritySwitchConfigKeys...)
 }
 
 func snapshotProtectedRuntimeSystemConfigs() map[string]string {

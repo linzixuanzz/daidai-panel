@@ -93,7 +93,7 @@ const {
   handleSaveProxy,
   handleSaveCaptcha,
   handleSaveSessionConfig,
-  handleSaveMcpConfig,
+  saveSecuritySwitches,
   handleSaveWecomTriggerConfig,
   handleSaveBackupSchedule
 } = config
@@ -272,6 +272,12 @@ onMounted(() => {
 // 所以放在 onActivated（首次挂载时它也会在 onMounted 之后跑一次）。
 // 程序改 v-model 不会触发 el-tabs 的 tab-change，加载要自己调
 onActivated(() => {
+  // v4.0.4：依赖管理页的系统命令行弹窗在命令行未开启时带 ?tab=task-exec 跳过来，直达「任务运行」卡
+  if (route.query.tab === 'task-exec' && isAdmin.value) {
+    activeTab.value = 'task-exec'
+    handleTabChange('task-exec')
+    return
+  }
   if (route.query.tab === 'security') {
     activeTab.value = 'security'
     const sub = route.query.security_tab
@@ -378,6 +384,7 @@ watch(
           :form="configForm"
           :config-schema="configSchema"
           :on-save="handleSaveTaskConfig"
+          :on-save-security-switches="saveSecuritySwitches"
         />
       </el-tab-pane>
 
@@ -435,9 +442,8 @@ watch(
       <el-tab-pane v-if="isAdmin" label="MCP 服务" name="mcp">
         <McpConfigCard
           :configs-loading="configsLoading"
-          :configs-saving="configsSaving"
           :form="configForm"
-          :on-save="handleSaveMcpConfig"
+          :on-save-security-switches="saveSecuritySwitches"
         />
       </el-tab-pane>
 

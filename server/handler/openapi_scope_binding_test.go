@@ -47,6 +47,11 @@ func collectServerEnforcedScopes(t *testing.T, serverRoot string) []string {
 		for _, match := range openAPIAccessCallPattern.FindAllStringSubmatch(string(content), -1) {
 			found[match[1]] = true
 		}
+		// v4.0.4：mcp 这个 scope 不走 OpenAPIAccess，而是由 MCP 入口（handler/mcp_auth.go、cmd/ddp/mcp.go）
+		// 用 mcptools.ScopesAllowMCP 显式校验；有调用点就算服务端强制了它。
+		if strings.Contains(string(content), "mcptools.ScopesAllowMCP(") {
+			found["mcp"] = true
+		}
 		return nil
 	})
 	if err != nil {
