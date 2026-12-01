@@ -65,6 +65,7 @@ const {
   loadVersion,
   handleCheckUpdate,
   handleUpdatePanel,
+  handleUploadUpdatePackage,
   handleRestartPanel,
   handleStopPanel,
   openReleaseNotes,
@@ -333,6 +334,7 @@ watch(
             :on-close-release-notes="closeReleaseNotes"
             :on-open-git-hub="openGitHub"
             :on-close-update-progress="closeUpdateProgress"
+            :on-upload-update-package="handleUploadUpdatePackage"
           />
         </div>
 

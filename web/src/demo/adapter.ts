@@ -800,6 +800,8 @@ route('GET', '/system/check-update', () => ({
 //      因为 useSettingsSecurity 的 doRestart() 把 restart 的异常 try/catch 吞掉了，
 //      光靠这里的 403【拦不住它】，它照样会往下调到轮询。
 route('POST', '/system/update', () => blocked())
+// 上传更新包（#189）：演示站结构上看不到入口（has_update 恒为 false、部署形态是 docker），拒绝理由同上
+route('POST', '/system/update/upload', () => blocked())
 route('POST', '/system/restart', () => blocked())
 route('POST', '/system/stop', () => blocked())
 route('POST', '/system/restore', () => blocked())

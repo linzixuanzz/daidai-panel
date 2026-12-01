@@ -185,6 +185,29 @@ export function useSettingsOverview() {
     }
   }
 
+  // 上传更新包（#189，仅二进制部署）。对话框负责收集文件和凭据，这里上传；
+  // 上传或校验失败时把异常原样抛回对话框（由它提示并决定清空密码还是验证码），不打开进度框。
+  // 服务端收下并开始更新后，与「立即更新」一样打开进度框、轮询更新状态。
+  async function handleUploadUpdatePackage(
+    file: File,
+    credentials: { password: string; totp_code?: string },
+    onProgress: (percent: number) => void,
+  ) {
+    if (updatingPanel.value) {
+      throw new Error('更新任务已经在进行中，请稍候')
+    }
+    const res = await systemApi.uploadUpdatePackage(file, credentials, onProgress)
+    updatingPanel.value = true
+    applyUpdateSnapshot(res.data || {
+      status: 'running',
+      phase: 'preparing',
+      message: '更新包校验通过，正在准备更新',
+      deployment_type: 'binary',
+      started_at: new Date().toISOString(),
+    })
+    startUpdateStatusPolling()
+  }
+
   function buildDockerUpdateConfirmMessage(mirrorHost?: string, pullImageName?: string) {
     const mirrorText = mirrorHost
       ? `当前将通过镜像源 ${mirrorHost} 拉取更新镜像。`
@@ -540,6 +563,7 @@ export function useSettingsOverview() {
     loadVersion,
     handleCheckUpdate,
     handleUpdatePanel,
+    handleUploadUpdatePackage,
     handleRestartPanel,
     handleStopPanel,
     openReleaseNotes,

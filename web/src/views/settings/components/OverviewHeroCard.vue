@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { MAGISK_STOP_SUPPORTED_SHELL_VERSION, type PanelUpdateStatus } from '@/api/system'
 import { useResponsive } from '@/composables/useResponsive'
 import { formatDateTime } from '@/utils/datetime'
 import { renderMarkdown } from '@/utils/markdown'
 import UpdateProgressDialog from './UpdateProgressDialog.vue'
+import UploadUpdatePackageDialog from './UploadUpdatePackageDialog.vue'
 
 const props = defineProps<{
   isAdmin: boolean
@@ -28,7 +29,17 @@ const props = defineProps<{
   onCloseReleaseNotes: () => void | Promise<void>
   onOpenGitHub: () => void
   onCloseUpdateProgress: () => void | Promise<void>
+  /** 上传更新包（#189，仅二进制部署）：上传并在成功后接着跟更新进度，失败时把异常抛回给对话框 */
+  onUploadUpdatePackage: (
+    file: File,
+    credentials: { password: string; totp_code?: string },
+    onProgress: (percent: number) => void,
+  ) => Promise<unknown>
 }>()
+
+// 上传更新包只给二进制部署：Docker / Magisk 各有自己的更新方式，服务端也会拒绝
+const isBinaryUpdateTarget = computed(() => props.updateInfo?.update_target?.deployment_type === 'binary')
+const uploadPackageVisible = ref(false)
 
 // issue #144 / v3.3.2：更新日志弹窗在移动端必须整屏。
 // 它带 append-to-body、遮罩直接铺满视口，不铺满就会出现「顶栏看得见却点不动」的观感。
@@ -161,6 +172,10 @@ const releaseNotesHtml = computed(() => {
               <el-button v-if="isAdmin && updateInfo.auto_update_supported" type="primary" size="small" round :loading="updatingPanel" @click="onStartUpdate">
                 {{ updateInfo.update_target?.update_manager === 'watchtower' || updateInfo.update_target?.watchtower_managed ? '触发 Watchtower 检查' : '立即更新' }}
               </el-button>
+              <!-- 在线更新下载不动（连不上 GitHub 下载地址）时的备用入口：自己下载好更新包再上传 -->
+              <el-button v-if="isAdmin && isBinaryUpdateTarget" size="small" round :disabled="updatingPanel" @click="uploadPackageVisible = true">
+                上传更新包
+              </el-button>
               <el-button size="small" round @click="onOpenReleaseNotes">查看更新日志</el-button>
             </div>
           </div>
@@ -194,6 +209,15 @@ const releaseNotesHtml = computed(() => {
     :update-status="updateStatus"
     :error-message="updateProgressError"
     :on-close="onCloseUpdateProgress"
+  />
+
+  <UploadUpdatePackageDialog
+    v-if="isAdmin && isBinaryUpdateTarget"
+    v-model:visible="uploadPackageVisible"
+    :asset-name="updateInfo?.update_target?.asset_name"
+    :latest-version="updateInfo?.latest"
+    :release-url="updateInfo?.release_url"
+    :submit="onUploadUpdatePackage"
   />
 
   <el-dialog :model-value="releaseNotesVisible" title="发现新版本" width="720px" :fullscreen="dialogFullscreen" append-to-body @close="onCloseReleaseNotes">

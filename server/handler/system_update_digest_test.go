@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"daidai-panel/testutil"
 )
@@ -66,6 +67,46 @@ func TestDownloadBinaryUpdateAssetVerifiesSHA256(t *testing.T) {
 	}
 	if hits.Load() != before {
 		t.Fatal("没有合法校验值时不应发起下载")
+	}
+}
+
+// 「慢而不断」的下载：先写一点再卡住，连续停滞超过阈值就要中止、报明原因，并删掉半截文件，不能一直占着更新锁（#189）。
+func TestDownloadBinaryUpdateAssetAbortsWhenStalled(t *testing.T) {
+	testutil.SetupTestEnv(t)
+
+	original := binaryUpdateDownloadStallTimeout
+	binaryUpdateDownloadStallTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { binaryUpdateDownloadStallTimeout = original })
+
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "1048576")
+		_, _ = w.Write([]byte("partial update package"))
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		// 卡住不再发数据，直到客户端断开或测试结束。
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer server.Close()
+	defer close(release)
+
+	sum := sha256.Sum256([]byte("whatever"))
+	archivePath := filepath.Join(t.TempDir(), "stalled.tar.gz")
+	start := time.Now()
+	err := downloadBinaryUpdateAsset(server.URL+"/stalled", archivePath, "sha256:"+hex.EncodeToString(sum[:]))
+	elapsed := time.Since(start)
+	if err == nil || !strings.Contains(err.Error(), "秒没有收到数据，已中止") || !strings.Contains(err.Error(), "上传更新包") {
+		t.Fatalf("停滞的下载应当报「没有收到数据，已中止」并提示上传更新包，实际 %v", err)
+	}
+	if elapsed > 10*time.Second {
+		t.Fatalf("停滞检测应当很快中止下载，实际耗时 %v", elapsed)
+	}
+	if _, statErr := os.Stat(archivePath); !os.IsNotExist(statErr) {
+		t.Fatal("停滞中止后不应留下半截更新包")
 	}
 }
 

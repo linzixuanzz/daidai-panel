@@ -909,6 +909,8 @@ func (h *SystemHandler) RegisterRoutes(r *gin.RouterGroup) {
 		sys.POST("/health-check", middleware.RequireRole("viewer"), h.RunHealthCheck)
 		sys.GET("/update-status", middleware.RequireAdmin(), h.UpdateStatus)
 		sys.POST("/update", middleware.RequireAdmin(), h.UpdatePanel)
+		// 上传更新包（#189）：只给二进制部署，handler 里还要验证密码（开了 2FA 还要验证码）并核对 Release 校验值。
+		sys.POST("/update/upload", middleware.RequireAdmin(), h.UploadPanelUpdate)
 		sys.POST("/restart", middleware.RequireAdmin(), h.Restart)
 		// 停止面板服务：仅 Magisk 模块版可用，handler 内部再做一次运行态与外壳版本门控。
 		// 不挂 OpenAPIAccess —— 这是「让面板彻底消失」的操作，只允许登录管理员本人执行。

@@ -163,6 +163,29 @@ export const systemApi = {
   checkUpdate: () => request.get('/system/check-update'),
   updateStatus: () => request.get('/system/update-status'),
   updatePanel: () => request.post('/system/update'),
+  /**
+   * 上传更新包（#189，v4.0.5，仅二进制部署）：文件必须与最新 Release 里本机平台附件的 SHA-256 一致，
+   * 还要带当前登录密码（开了两步验证再带 totp_code）。成功后返回与 updatePanel 相同的更新状态快照，
+   * 之后照常轮询 updateStatus。身份验证失败时是 400 / 429 + code（同安全开关）。
+   * 密码字段放在文件前面，便于服务端按顺序读取。
+   */
+  uploadUpdatePackage: (
+    file: File,
+    credentials: { password: string; totp_code?: string },
+    onProgress?: (percent: number) => void,
+  ) => {
+    const formData = new FormData()
+    formData.append('password', credentials.password)
+    if (credentials.totp_code) formData.append('totp_code', credentials.totp_code)
+    formData.append('file', file)
+    return request.post('/system/update/upload', formData, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: 0,
+      onUploadProgress: onProgress
+        ? (e: any) => { if (e.total) onProgress(Math.round((e.loaded * 100) / e.total)) }
+        : undefined,
+    }) as Promise<{ message?: string; data?: PanelUpdateStatus }>
+  },
   restart: () => request.post('/system/restart'),
   /**
    * 停止面板服务 —— 只有 Magisk 模块版可用，且要求外壳版本 >= 2。
