@@ -82,9 +82,6 @@ func TestParseCommandExecutionPlanSupportsTaskModesAndArgs(t *testing.T) {
 		if plan.Mode != commandModeConc {
 			t.Fatalf("expected conc mode, got %q", plan.Mode)
 		}
-		if !plan.SuppressLiveOutput {
-			t.Fatal("expected conc mode to suppress live output")
-		}
 		if plan.EnvName != "JD_COOKIE" {
 			t.Fatalf("expected env name JD_COOKIE, got %q", plan.EnvName)
 		}
@@ -365,7 +362,7 @@ func TestDesiAndConcNarrowEnvToSelectedAccounts(t *testing.T) {
 	}
 
 	concPlan := &CommandExecutionPlan{Mode: commandModeConc, EnvName: "JD_COOKIE", AccountSpec: "1-max"}
-	selections, err := resolveTaskAccountSelections(envVars, concPlan.EnvName, concPlan.AccountSpec)
+	selections, _, err := resolveTaskAccountSelections(envVars, concPlan.EnvName, concPlan.AccountSpec)
 	if err != nil {
 		t.Fatalf("resolve conc selections: %v", err)
 	}
@@ -383,7 +380,7 @@ func TestResolveTaskAccountSelections(t *testing.T) {
 		"JD_COOKIE": "a&b&c",
 	}
 
-	selections, err := resolveTaskAccountSelections(envVars, "JD_COOKIE", "1-2 3")
+	selections, _, err := resolveTaskAccountSelections(envVars, "JD_COOKIE", "1-2 3")
 	if err != nil {
 		t.Fatalf("resolve task account selections: %v", err)
 	}
@@ -403,7 +400,7 @@ func TestResolveTaskAccountSelectionsSupportsDoubleAmpersandSeparator(t *testing
 		"JD_COOKIE": "pt_key=one&a=1&&pt_key=two&b=2",
 	}
 
-	selections, err := resolveTaskAccountSelections(envVars, "JD_COOKIE", "1-2")
+	selections, _, err := resolveTaskAccountSelections(envVars, "JD_COOKIE", "1-2")
 	if err != nil {
 		t.Fatalf("resolve task account selections with double ampersand: %v", err)
 	}
@@ -423,7 +420,7 @@ func TestResolveTaskAccountSelectionsSupportsEscapedAmpersands(t *testing.T) {
 		"JD_COOKIE": `pt_key=one\&a=1&pt_key=two\&b=2`,
 	}
 
-	selections, err := resolveTaskAccountSelections(envVars, "JD_COOKIE", "2")
+	selections, _, err := resolveTaskAccountSelections(envVars, "JD_COOKIE", "2")
 	if err != nil {
 		t.Fatalf("resolve task account selections with escaped ampersands: %v", err)
 	}

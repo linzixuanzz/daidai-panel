@@ -40,18 +40,17 @@ const (
 )
 
 type CommandExecutionPlan struct {
-	Interpreter        string
-	FullPath           string
-	ManagedCommand     string
-	PythonModule       string
-	WorkDir            string
-	ScriptArgs         []string
-	TimeoutOverride    *int
-	SkipRandomDelay    bool
-	SuppressLiveOutput bool
-	Mode               commandExecutionMode
-	EnvName            string
-	AccountSpec        string
+	Interpreter     string
+	FullPath        string
+	ManagedCommand  string
+	PythonModule    string
+	WorkDir         string
+	ScriptArgs      []string
+	TimeoutOverride *int
+	SkipRandomDelay bool
+	Mode            commandExecutionMode
+	EnvName         string
+	AccountSpec     string
 
 	// ScriptToken 是命令里被认作脚本路径的那段原始文本（多个 token 按空格拼回），如 "./a.py"、"demo folder/my script.py"。
 	// 执行链路不读它。它存在的原因：FullPath 已经被 ResolveWithinBase 用 EvalSymlinks 解析过，
@@ -96,8 +95,9 @@ func RunCommandWithPlan(plan *CommandExecutionPlan, timeout int, envVars map[str
 
 	// desi：上面 applyCommandEnvOverrides 已经按同样的参数解析成功过，这里再解析一次不会出错
 	var desiSelections []taskAccountSelection
+	var desiSkipped []string
 	if plan.Mode == commandModeDesi {
-		desiSelections, _ = resolveTaskAccountSelections(envVars, plan.EnvName, plan.AccountSpec)
+		desiSelections, desiSkipped, _ = resolveTaskAccountSelections(envVars, plan.EnvName, plan.AccountSpec)
 		// #187：脚本带着 DAIDAI_TOKEN 调 /envs 会把全部账号重新读回来，所以换成只看得到选中那几个账号的派生令牌，
 		// 进程结束（含启动失败、被停止、超时）就吊销。签不出来时照旧用本次运行的令牌，不因此跑不了任务。
 		desiValues := make([]string, 0, len(desiSelections))
@@ -116,7 +116,7 @@ func RunCommandWithPlan(plan *CommandExecutionPlan, timeout int, envVars map[str
 		// #187：desi 只把选中的账号交给脚本，脚本按自己收到的列表从 1 编号，用户会以为「跑的都是账号 1」，
 		// 这里打一行说明。
 		if plan.Mode == commandModeDesi && len(desiSelections) > 0 {
-			onOutput(taskAccountModeNotice(plan, len(splitTaskEnvValues(envVars[plan.EnvName])), desiSelections) + "\n")
+			onOutput(taskAccountModeNotice(plan, len(splitTaskEnvValues(envVars[plan.EnvName])), desiSelections, desiSkipped) + "\n")
 		}
 		emitRuntimeEnvLimitWarnings(resolvedEnv, plan.Interpreter, func(line string) {
 			onOutput(line + "\n")
@@ -296,7 +296,6 @@ func applyTaskCommandRemainder(plan *CommandExecutionPlan, remainder []string, f
 		}
 		plan.Mode = commandModeConc
 		plan.SkipRandomDelay = true
-		plan.SuppressLiveOutput = true
 		plan.EnvName = remainder[1]
 		plan.AccountSpec = strings.Join(remainder[2:], " ")
 	case "desi":
@@ -912,7 +911,7 @@ func isBenignProcessPipeReadError(err error) bool {
 }
 
 func runConcurrentCommand(plan *CommandExecutionPlan, timeout int, envVars map[string]string, maxLogSize int, onOutput OnOutputFunc, onProcessStart ...OnProcessStartFunc) (*ScriptResult, *os.Process, error) {
-	selections, err := resolveTaskAccountSelections(envVars, plan.EnvName, plan.AccountSpec)
+	selections, skipped, err := resolveTaskAccountSelections(envVars, plan.EnvName, plan.AccountSpec)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -964,7 +963,7 @@ func runConcurrentCommand(plan *CommandExecutionPlan, timeout int, envVars map[s
 	// #187：起各账号进程之前先打一行说明（只打一次）。每个进程只拿到自己那一个账号，
 	// 脚本日志里的「账号1」其实是该进程分到的账号，用户常误以为全跑成了账号 1。
 	// 这行没有 [EnvName#N] 前缀，开头就是登记在 panelMetaLinePrefixes 里的「[按账号并发]」。
-	appendLine(taskAccountModeNotice(plan, len(splitTaskEnvValues(envVars[plan.EnvName])), selections))
+	appendLine(taskAccountModeNotice(plan, len(splitTaskEnvValues(envVars[plan.EnvName])), selections, skipped))
 
 	// conc 会为每个账号各起一个进程，环境只差 EnvName 这一条，
 	// 所以按第一个账号体检一次即可，避免同一段提示刷 N 遍。
@@ -1048,8 +1047,9 @@ func runConcurrentCommand(plan *CommandExecutionPlan, timeout int, envVars map[s
 const taskAccountNoticeMaxIndexes = 20
 
 // taskAccountModeNotice 生成 conc / desi 模式打进任务日志的那行说明（#187），其它模式返回空串。
-// total 是变量里的账号总数，selections 是本次选中的账号。两种前缀都已登记到 panelMetaLinePrefixes。
-func taskAccountModeNotice(plan *CommandExecutionPlan, total int, selections []taskAccountSelection) string {
+// total 是变量里的账号总数，selections 是本次选中的账号，skipped 是超出总数被跳过的序号（#190，可为空）。
+// 两种前缀都已登记到 panelMetaLinePrefixes；跳过说明并在同一行末尾，不另起一行、不新增前缀。
+func taskAccountModeNotice(plan *CommandExecutionPlan, total int, selections []taskAccountSelection, skipped []string) string {
 	// 序号超过 20 个只列前 20 个，后面写「等 N 个」；不超过就是「1、2、3 个」
 	shown := selections
 	if len(shown) > taskAccountNoticeMaxIndexes {
@@ -1064,32 +1064,40 @@ func taskAccountModeNotice(plan *CommandExecutionPlan, total int, selections []t
 		indexText = fmt.Sprintf("%s 等 %d 个", strings.Join(indexes, "、"), len(selections))
 	}
 
+	// #190：写了超出总数的序号时，在说明行末尾交代一句跳过了哪些
+	skippedText := ""
+	if len(skipped) > 0 {
+		skippedText = fmt.Sprintf("。第 %s 个超出范围已跳过（禁用或删除的账号不计入序号）", strings.Join(skipped, "、"))
+	}
+
 	switch plan.Mode {
 	case commandModeConc:
-		return fmt.Sprintf("[按账号并发] %s 共 %d 个账号（只算已启用的，按环境变量页顺序），本次运行第 %s，每个账号单独一个进程。每个进程只拿到自己那一个账号，脚本日志里的「账号1」指的是该进程分到的账号，以行首 [%s#序号] 为准",
-			plan.EnvName, total, indexText, plan.EnvName)
+		return fmt.Sprintf("[按账号并发] %s 共 %d 个账号（只算已启用的，按环境变量页顺序），本次运行第 %s，每个账号单独一个进程。每个进程只拿到自己那一个账号，脚本日志里的「账号1」指的是该进程分到的账号，以行首 [%s#序号] 为准%s",
+			plan.EnvName, total, indexText, plan.EnvName, skippedText)
 	case commandModeDesi:
-		return fmt.Sprintf("[指定账号] 只把 %s 共 %d 个账号（只算已启用的，按环境变量页顺序）中的第 %s交给脚本，脚本自己的编号会从 1 开始",
-			plan.EnvName, total, indexText)
+		return fmt.Sprintf("[指定账号] 只把 %s 共 %d 个账号（只算已启用的，按环境变量页顺序）中的第 %s交给脚本，脚本自己的编号会从 1 开始%s",
+			plan.EnvName, total, indexText, skippedText)
 	}
 	return ""
 }
 
-func resolveTaskAccountSelections(envVars map[string]string, envName, accountSpec string) ([]taskAccountSelection, error) {
+// resolveTaskAccountSelections 按序号写法挑出账号；skipped 是超出账号总数、被跳过的序号（#190），
+// 由调用方并进账号说明行。conc / desi 的所有入口都经过这里，跳过口径一致。
+func resolveTaskAccountSelections(envVars map[string]string, envName, accountSpec string) ([]taskAccountSelection, []string, error) {
 	envName = strings.TrimSpace(envName)
 	if envName == "" {
-		return nil, fmt.Errorf("缺少环境变量名称")
+		return nil, nil, fmt.Errorf("缺少环境变量名称")
 	}
 
 	rawValue, exists := envVars[envName]
 	if !exists || strings.TrimSpace(rawValue) == "" {
-		return nil, fmt.Errorf("环境变量 %s 不存在或为空", envName)
+		return nil, nil, fmt.Errorf("环境变量 %s 不存在或为空", envName)
 	}
 
 	values := splitTaskEnvValues(rawValue)
-	indices, err := parseTaskAccountSpec(accountSpec, len(values))
+	indices, skipped, err := parseTaskAccountSpec(accountSpec, len(values))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	selections := make([]taskAccountSelection, 0, len(indices))
@@ -1099,12 +1107,15 @@ func resolveTaskAccountSelections(envVars map[string]string, envName, accountSpe
 			Value: values[index-1],
 		})
 	}
-	return selections, nil
+	return selections, skipped, nil
 }
 
-func parseTaskAccountSpec(spec string, total int) ([]int, error) {
+// parseTaskAccountSpec 把序号写法展开成序号列表（从 1 起，只数已启用的账号，与青龙一致）。
+// #190：超出总数的序号（含区间里超出的那一段）不再让整批失败，而是放进 skipped 跳过；
+// 一个有效序号都没有时才报错。非数字、0、负数这类写法错误照旧报「无效的账号序号」。
+func parseTaskAccountSpec(spec string, total int) ([]int, []string, error) {
 	if total <= 0 {
-		return nil, fmt.Errorf("环境变量账号数量为空")
+		return nil, nil, fmt.Errorf("环境变量账号数量为空")
 	}
 
 	spec = strings.TrimSpace(spec)
@@ -1118,14 +1129,16 @@ func parseTaskAccountSpec(spec string, total int) ([]int, error) {
 
 	seen := make(map[int]bool)
 	indices := make([]int, 0)
+	seenSkipped := make(map[string]bool)
+	skipped := make([]string, 0)
 
 	for _, token := range tokens {
 		if token == "" {
 			continue
 		}
-		expanded, err := expandTaskAccountToken(token, total)
+		expanded, tokenSkipped, err := expandTaskAccountToken(token, total)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for _, index := range expanded {
 			if !seen[index] {
@@ -1133,50 +1146,97 @@ func parseTaskAccountSpec(spec string, total int) ([]int, error) {
 				indices = append(indices, index)
 			}
 		}
+		for _, text := range tokenSkipped {
+			if !seenSkipped[text] {
+				seenSkipped[text] = true
+				skipped = append(skipped, text)
+			}
+		}
 	}
 
 	if len(indices) == 0 {
-		return nil, fmt.Errorf("未匹配到有效的账号序号")
+		if len(skipped) > 0 {
+			return nil, nil, fmt.Errorf("第 %s 个账号不存在，当前只有 %d 个已启用账号", strings.Join(skipped, "、"), total)
+		}
+		return nil, nil, fmt.Errorf("未匹配到有效的账号序号")
 	}
 
-	return indices, nil
+	return indices, skipped, nil
 }
 
-func expandTaskAccountToken(token string, total int) ([]int, error) {
+// expandTaskAccountToken 展开一个序号或区间（1-3、1~3、1_3，倒着写如 3-1 按倒序展开）。
+// 超出总数的部分放进 skipped：不多就逐个列出（7、8、9），一长串（如 1-99999）就写成区间「6-99999」，
+// 也免得按区间长度真的去循环、分配内存。
+func expandTaskAccountToken(token string, total int) ([]int, []string, error) {
 	token = strings.TrimSpace(strings.ToLower(token))
 	for _, sep := range []string{"-", "~", "_"} {
 		if strings.Contains(token, sep) {
 			parts := strings.SplitN(token, sep, 2)
 			start, err := parseTaskAccountEndpoint(parts[0], total)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			end, err := parseTaskAccountEndpoint(parts[1], total)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
-			step := 1
-			if start > end {
-				step = -1
+
+			// 「6-max」这种写法：起点已经超出总数时，max 不能把区间倒过来变成 6→5 去跑第 5 个，整段按超出处理
+			if endRaw := strings.TrimSpace(parts[1]); (endRaw == "" || endRaw == "max") && start > total {
+				end = start
 			}
-			result := make([]int, 0, absInt(start-end)+1)
-			for current := start; ; current += step {
-				result = append(result, current)
-				if current == end {
-					break
+
+			low, high := start, end
+			if low > high {
+				low, high = high, low
+			}
+
+			// 区间里超出总数的那一段
+			skipped := make([]string, 0)
+			if high > total {
+				outLow := low
+				if outLow <= total {
+					outLow = total + 1
+				}
+				if high-outLow+1 <= taskAccountNoticeMaxIndexes {
+					for current := outLow; current <= high; current++ {
+						skipped = append(skipped, strconv.Itoa(current))
+					}
+				} else {
+					skipped = append(skipped, fmt.Sprintf("%d-%d", outLow, high))
+				}
+				high = total
+			}
+
+			// 区间里有效的那一段，按书写方向展开；整段都超出时 low > high，什么都不加
+			result := make([]int, 0)
+			if low <= high {
+				if start <= end {
+					for current := low; current <= high; current++ {
+						result = append(result, current)
+					}
+				} else {
+					for current := high; current >= low; current-- {
+						result = append(result, current)
+					}
 				}
 			}
-			return result, nil
+			return result, skipped, nil
 		}
 	}
 
 	value, err := parseTaskAccountEndpoint(token, total)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return []int{value}, nil
+	if value > total {
+		return nil, []string{strconv.Itoa(value)}, nil
+	}
+	return []int{value}, nil, nil
 }
 
+// parseTaskAccountEndpoint 解析单个序号端点：空串和 max 表示最后一个账号。
+// 只拒绝写法错误（非数字、0、负数）；超出总数的数字原样返回，由 expandTaskAccountToken 归进跳过列表（#190）。
 func parseTaskAccountEndpoint(raw string, total int) (int, error) {
 	raw = strings.TrimSpace(strings.ToLower(raw))
 	switch raw {
@@ -1185,7 +1245,7 @@ func parseTaskAccountEndpoint(raw string, total int) (int, error) {
 	}
 
 	value, err := strconv.Atoi(raw)
-	if err != nil || value < 1 || value > total {
+	if err != nil || value < 1 {
 		return 0, fmt.Errorf("无效的账号序号: %s", raw)
 	}
 	return value, nil
@@ -1197,7 +1257,8 @@ func applyCommandEnvOverrides(plan *CommandExecutionPlan, envVars map[string]str
 		return cloned, nil
 	}
 
-	selections, err := resolveTaskAccountSelections(cloned, plan.EnvName, plan.AccountSpec)
+	// 跳过的序号由 RunCommandWithPlan 打进说明行，这里只管把选中的账号写回变量
+	selections, _, err := resolveTaskAccountSelections(cloned, plan.EnvName, plan.AccountSpec)
 	if err != nil {
 		return nil, err
 	}
@@ -1236,13 +1297,6 @@ func cloneEnvMap(envVars map[string]string) map[string]string {
 		cloned[key] = value
 	}
 	return cloned
-}
-
-func absInt(value int) int {
-	if value < 0 {
-		return -value
-	}
-	return value
 }
 
 func buildCmd(plan *CommandExecutionPlan, workDir string, envVars map[string]string) (*exec.Cmd, func(), error) {

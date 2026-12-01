@@ -293,7 +293,7 @@ func (h *LogHandler) Stream(c *gin.Context) {
 			idleCount++
 			if idleCount >= 120 {
 				// 等满约 60s（120 * 500ms）TinyLog 始终未出现：该任务没有可流式的实时日志
-				// （典型为 conc / SuppressLiveOutput 抑制输出的运行任务）。此处直接发 finished，
+				// （v4.0.5 起 conc 也建实时日志，不再有抑制输出的模式，这里只剩状态停在运行中却没有实时日志的异常兜底）。此处直接发 finished，
 				// 不再用 streamDoneEvent —— 否则 status==running 会回 reconnect，
 				// 而前端重连后仍是 tl==nil，60s 后又超时，形成无可续流的无限重连风暴。
 				fmt.Fprintf(w, "event: done\ndata: finished\n\n")

@@ -119,7 +119,7 @@ let waitingPollCount = 0
 // C-log-follow-4 ②：等待链（keepWaitingForPendingTask / 排队轮询 pollPendingTaskUntilRunning）查到任务已在运行、
 // 从轮询切回实时 SSE 之后置 true；流里收到真实数据、或重新打开 / 切换任务起新会话时复位。
 // 作用是「一次等待里只切一次」，防的是「日志行已建、日志文件还没写出第一行」这个窗口：
-// 没有 TinyLog 的运行任务（conc / SuppressLiveOutput）切回流后，服务端运行中分支要空等约 60s 才回 done:finished
+// 没有 TinyLog 的运行任务（v4.0.5 起 conc 也有实时日志、不再有抑制输出的模式，只剩状态停在运行中却没建实时日志的异常情况）切回流后，服务端运行中分支要空等约 60s 才回 done:finished
 // （server/handler/log.go）；收口时 latest-log 回退读日志文件，文件还是空的就又落回等待链，不设闸会每轮再切一次、再空等 60s。
 // 文件写出第一行后（执行器一开跑就写「=== 开始执行 ===」），latest-log 拿得到正文、渲染后不再进等待链，这道闸就用不上了。
 let waitingSwitchedToStream = false

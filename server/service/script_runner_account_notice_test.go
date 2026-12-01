@@ -13,20 +13,20 @@ import (
 func TestTaskAccountModeNoticeContent(t *testing.T) {
 	selections := []taskAccountSelection{{Index: 1}, {Index: 2}, {Index: 3}}
 
-	conc := taskAccountModeNotice(&CommandExecutionPlan{Mode: commandModeConc, EnvName: "CK"}, 3, selections)
+	conc := taskAccountModeNotice(&CommandExecutionPlan{Mode: commandModeConc, EnvName: "CK"}, 3, selections, nil)
 	wantConc := "[按账号并发] CK 共 3 个账号（只算已启用的，按环境变量页顺序），本次运行第 1、2、3 个，每个账号单独一个进程。每个进程只拿到自己那一个账号，脚本日志里的「账号1」指的是该进程分到的账号，以行首 [CK#序号] 为准"
 	if conc != wantConc {
 		t.Fatalf("conc 说明行不对：\n got %q\nwant %q", conc, wantConc)
 	}
 
-	desi := taskAccountModeNotice(&CommandExecutionPlan{Mode: commandModeDesi, EnvName: "CK"}, 3, selections[1:])
+	desi := taskAccountModeNotice(&CommandExecutionPlan{Mode: commandModeDesi, EnvName: "CK"}, 3, selections[1:], nil)
 	wantDesi := "[指定账号] 只把 CK 共 3 个账号（只算已启用的，按环境变量页顺序）中的第 2、3 个交给脚本，脚本自己的编号会从 1 开始"
 	if desi != wantDesi {
 		t.Fatalf("desi 说明行不对：\n got %q\nwant %q", desi, wantDesi)
 	}
 
 	for _, mode := range []commandExecutionMode{commandModeNormal, commandModeNow} {
-		if got := taskAccountModeNotice(&CommandExecutionPlan{Mode: mode, EnvName: "CK"}, 3, selections); got != "" {
+		if got := taskAccountModeNotice(&CommandExecutionPlan{Mode: mode, EnvName: "CK"}, 3, selections, nil); got != "" {
 			t.Fatalf("%s 模式不该有账号说明，实际 %q", mode, got)
 		}
 	}
@@ -39,7 +39,7 @@ func TestTaskAccountModeNoticeTruncatesLongIndexList(t *testing.T) {
 		selections = append(selections, taskAccountSelection{Index: i})
 	}
 
-	got := taskAccountModeNotice(&CommandExecutionPlan{Mode: commandModeDesi, EnvName: "CK"}, 30, selections)
+	got := taskAccountModeNotice(&CommandExecutionPlan{Mode: commandModeDesi, EnvName: "CK"}, 30, selections, nil)
 	want := "[指定账号] 只把 CK 共 30 个账号（只算已启用的，按环境变量页顺序）中的第 1、2、3、4、5、6、7、8、9、10、11、12、13、14、15、16、17、18、19、20 等 25 个交给脚本，脚本自己的编号会从 1 开始"
 	if got != want {
 		t.Fatalf("超过 20 个序号时应截断：\n got %q\nwant %q", got, want)
@@ -49,7 +49,7 @@ func TestTaskAccountModeNoticeTruncatesLongIndexList(t *testing.T) {
 	}
 
 	// 正好 20 个不截断
-	exact := taskAccountModeNotice(&CommandExecutionPlan{Mode: commandModeConc, EnvName: "CK"}, 20, selections[:20])
+	exact := taskAccountModeNotice(&CommandExecutionPlan{Mode: commandModeConc, EnvName: "CK"}, 20, selections[:20], nil)
 	if strings.Contains(exact, "等 ") || !strings.Contains(exact, "第 1、2、3、4、5、6、7、8、9、10、11、12、13、14、15、16、17、18、19、20 个，") {
 		t.Fatalf("正好 20 个时应完整列出且不写「等」：%q", exact)
 	}
@@ -60,8 +60,8 @@ func TestTaskAccountModeNoticeTruncatesLongIndexList(t *testing.T) {
 func TestTaskAccountModeNoticeRegisteredAsPanelMeta(t *testing.T) {
 	selections := []taskAccountSelection{{Index: 1}, {Index: 2}}
 	lines := []string{
-		taskAccountModeNotice(&CommandExecutionPlan{Mode: commandModeConc, EnvName: "CK"}, 2, selections),
-		taskAccountModeNotice(&CommandExecutionPlan{Mode: commandModeDesi, EnvName: "CK"}, 2, selections),
+		taskAccountModeNotice(&CommandExecutionPlan{Mode: commandModeConc, EnvName: "CK"}, 2, selections, nil),
+		taskAccountModeNotice(&CommandExecutionPlan{Mode: commandModeDesi, EnvName: "CK"}, 2, selections, nil),
 	}
 	for _, line := range lines {
 		if !isPanelMetaLine(line) {
@@ -145,8 +145,8 @@ func TestRunCommandEmitsAccountModeNotice(t *testing.T) {
 // 脚本没输出就失败时它是唯一一行，不能被当成摘要；只有一行错误时它也不能成为通用摘要的「上下文」。
 func TestTaskAccountModeNoticeExcludedFromFailureSummary(t *testing.T) {
 	selections := []taskAccountSelection{{Index: 2}, {Index: 3}}
-	desi := taskAccountModeNotice(&CommandExecutionPlan{Mode: commandModeDesi, EnvName: "CK"}, 3, selections)
-	conc := taskAccountModeNotice(&CommandExecutionPlan{Mode: commandModeConc, EnvName: "CK"}, 3, selections)
+	desi := taskAccountModeNotice(&CommandExecutionPlan{Mode: commandModeDesi, EnvName: "CK"}, 3, selections, nil)
+	conc := taskAccountModeNotice(&CommandExecutionPlan{Mode: commandModeConc, EnvName: "CK"}, 3, selections, nil)
 
 	for _, notice := range []string{desi, conc} {
 		// 脚本无输出失败：只剩说明行和面板的起止行
@@ -164,8 +164,8 @@ func TestTaskAccountModeNoticeExcludedFromFailureSummary(t *testing.T) {
 // #187 复核 R8：「需要关注」详情不选账号说明行，但照旧会选其它面板行。
 func TestPickAttentionDetailSkipsAccountModeNotice(t *testing.T) {
 	selections := []taskAccountSelection{{Index: 2}, {Index: 3}}
-	desi := taskAccountModeNotice(&CommandExecutionPlan{Mode: commandModeDesi, EnvName: "CK"}, 3, selections)
-	conc := taskAccountModeNotice(&CommandExecutionPlan{Mode: commandModeConc, EnvName: "CK"}, 3, selections)
+	desi := taskAccountModeNotice(&CommandExecutionPlan{Mode: commandModeDesi, EnvName: "CK"}, 3, selections, nil)
+	conc := taskAccountModeNotice(&CommandExecutionPlan{Mode: commandModeConc, EnvName: "CK"}, 3, selections, nil)
 
 	for _, notice := range []string{desi, conc} {
 		if got := PickAttentionDetail(notice + "\n"); got != "" {

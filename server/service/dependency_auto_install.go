@@ -1,6 +1,7 @@
 package service
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -144,6 +145,9 @@ func DetectAutoInstallCandidate(ext, output, workDir string) *AutoInstallCandida
 	return nil
 }
 
+// autoInstallGoEnvKeys 是 go get 自动安装时从任务变量里透传的键，只限 Go 工具链自己的配置。
+var autoInstallGoEnvKeys = []string{"GOPROXY", "GOPRIVATE", "GONOSUMDB", "GONOPROXY", "GOSUMDB", "GOFLAGS", "GOPATH", "GOMODCACHE", "GOINSECURE"}
+
 func InstallAutoDependency(candidate *AutoInstallCandidate, envVars map[string]string) AutoInstallResult {
 	if candidate == nil {
 		return AutoInstallResult{Error: "未找到可自动安装的依赖"}
@@ -153,10 +157,13 @@ func InstallAutoDependency(candidate *AutoInstallCandidate, envVars map[string]s
 		return AutoInstallResult{Error: err.Error()}
 	}
 
-	baseEnv := buildEnvSlice(envVars)
+	// 安装命令的进程环境与「依赖管理」手动安装同口径（见 handler/deps.go），不带任务变量：
+	// 以前用 os.Environ() + 任务的全部变量，变量一大（单条超 128 KiB 或总量超 ARG_MAX）execve 直接 E2BIG，
+	// pip 一行输出都没有就失败，日志里只剩「安装失败: 未知错误」。脚本自己的变量走 env.json，不受影响。
+	// envVars 只用来读 Python 版本、给 go get 挑 GOPROXY 这类键，其余不进安装进程。
 	switch candidate.Manager {
 	case "python":
-		pipEnv := PipInstallEnv(baseEnv, CurrentPipMirror())
+		pipEnv := append(PipInstallEnv(AppendProxyEnv(os.Environ()), CurrentPipMirror()), "TMPDIR=/tmp")
 		pythonVersion := ResolvePythonVersionFromEnv(envVars)
 		candidate.PythonVersion = pythonVersion
 		cmd, err := NewPipInstallCommandForPythonVersion(pythonVersion, candidate.PackageName)
@@ -189,11 +196,11 @@ func InstallAutoDependency(candidate *AutoInstallCandidate, envVars map[string]s
 		defer unlock()
 
 		notice := NodeInstallCompatibilityNotice(candidate.PackageName)
+		// NewNpmInstallCommand 已经设好了 npm 的进程环境（代理 + 镜像源），这里不再覆盖。
 		cmd, err := NewNpmInstallCommand(candidate.PackageName)
 		if err != nil {
 			return AutoInstallResult{Error: err.Error()}
 		}
-		cmd.Env = NpmInstallEnv(baseEnv, CurrentNpmMirror())
 		out, err := cmd.CombinedOutput()
 		if notice != "" {
 			// 自动安装成功后也会把安装日志写入依赖记录，先把兼容映射决策一起存进去。
@@ -203,7 +210,14 @@ func InstallAutoDependency(candidate *AutoInstallCandidate, envVars map[string]s
 	case "go":
 		cmd := exec.Command("go", "get", candidate.PackageName)
 		cmd.Dir = candidate.WorkDir
-		cmd.Env = baseEnv
+		cmd.Env = AppendProxyEnv(os.Environ())
+		// Go 没有「依赖管理」里的手动安装兜底，用户在环境变量页配的 GOPROXY 等要带上，否则国内网络 go get 会失败。
+		// 只挑这几个 Go 工具链的键（存在且非空才加），其它任务变量仍不进安装进程，免得 E2BIG。
+		for _, key := range autoInstallGoEnvKeys {
+			if value := envVars[key]; value != "" {
+				cmd.Env = append(cmd.Env, key+"="+value)
+			}
+		}
 		out, err := cmd.CombinedOutput()
 		return completeAutoInstall(candidate, out, err)
 	default:
@@ -380,10 +394,21 @@ func dedupFlags(flags []string) []string {
 func completeAutoInstall(candidate *AutoInstallCandidate, out []byte, err error) AutoInstallResult {
 	logText := string(out)
 	if err != nil {
+		errorText := strings.TrimSpace(logText)
+		if errorText == "" {
+			// 一行输出都没有：要么命令根本没跑起来（如 argument list too long、找不到可执行文件），
+			// 要么跑了但什么都没打印就退出了。两种都把 err 原文带上，不再让调用方落到「未知错误」。
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) {
+				errorText = "安装命令没有任何输出就退出了：" + err.Error()
+			} else {
+				errorText = "安装命令未能运行：" + err.Error()
+			}
+		}
 		return AutoInstallResult{
 			Success: false,
 			Log:     logText,
-			Error:   strings.TrimSpace(logText),
+			Error:   errorText,
 		}
 	}
 

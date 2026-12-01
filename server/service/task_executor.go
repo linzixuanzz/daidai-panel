@@ -184,17 +184,16 @@ func (e *TaskExecutor) OnTaskExecuting(req *ExecutionRequest) error {
 		"last_run_at": now,
 	})
 
+	// 每种模式都建实时日志（#190）：conc 以前不建，运行中看不到输出、执行记录也是空的，只能去日志文件里翻。
+	// conc 各账号的输出由 runConcurrentCommand 的 appendLine 加锁串行写入，每行带 [变量名#序号] 前缀，不会交错。
 	logID := fmt.Sprintf("%d_%d", task.ID, now.UnixNano())
-	var tinyLog *TinyLog
-	if !plan.SuppressLiveOutput {
-		tinyLog, err = GetTinyLogManager().Create(logID)
-		if err != nil {
-			// 准备失败，这次执行不会再有 runTask 来结算：窗口必须在这里关掉。
-			e.closePreparedRun(req)
-			return fmt.Errorf("failed to create log: %w", err)
-		}
-		req.LogID = logID
+	tinyLog, err := GetTinyLogManager().Create(logID)
+	if err != nil {
+		// 准备失败，这次执行不会再有 runTask 来结算：窗口必须在这里关掉。
+		e.closePreparedRun(req)
+		return fmt.Errorf("failed to create log: %w", err)
 	}
+	req.LogID = logID
 
 	relLogPath := GetRelativeLogPathForTask(task)
 	runningStatus := model.LogStatusRunning
@@ -1929,14 +1928,6 @@ func RecordAutoInstalledDepForPythonVersion(depType, name, installLog, pythonVer
 		Log:           installLog,
 	}
 	database.DB.Create(&dep)
-}
-
-func buildEnvSlice(envVars map[string]string) []string {
-	env := os.Environ()
-	for k, v := range envVars {
-		env = append(env, k+"="+v)
-	}
-	return env
 }
 
 func parseTaskExtensions(raw string) map[string]bool {
