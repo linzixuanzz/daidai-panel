@@ -5425,7 +5425,7 @@ go func() {
 - 🔴 ctx 取消分支 return 之前**必须先写终止事件再 Flush**。干净结束的响应不会触发网页 `sse.ts` 的任何回调，日志弹窗、日志管理、依赖页只认 `done` 与 `onError`，会静默卡在「运行中」。
   原来被 SIGKILL 是异常断开、会走 `onError`，所以漏发是新设计才会引入的回退。客户端自己断开时这次写入只是写失败，无副作用。
   - 实时日志 `GET /logs/:id/stream`：`event: done` + `data: reconnect`（与会话撤销同口径；网页与 APP 去重连，面板没起来就走各自的出错收口）。三个分支都要：
-    TinyLog 实时分支的 `ctx.Done`、排队中短轮询的 `ctx.Done`、运行中却没有 TinyLog 的 `c.Stream` 轮询分支（典型是 conc 模式 / 抑制实时输出的任务）。
+    TinyLog 实时分支的 `ctx.Done`、排队中短轮询的 `ctx.Done`、运行中却没有 TinyLog 的 `c.Stream` 轮询分支（v4.0.5 起 conc 也建 TinyLog，只剩状态停在运行中却没建实时日志的异常情况）。
     `c.Stream` 只认客户端断开、不认 ctx：**每轮开头**判 `c.Request.Context().Err() != nil`，两轮之间的 500ms 等待也 `select` ctx，否则要轮询满 60 秒。
   - 依赖安装输出 `GET /deps/:id/log-stream`、订阅拉取输出 `GET /subscriptions/:id/pull-stream`：**同样**是 `event: done` + `data: reconnect`，三条流同值。
     🔴 不能发 `timeout`：APP 的依赖页、订阅页（从仓库最早的 tag v1.0.2 起）把 `reconnect` 以外的 `done` 都当成完成，收到 `timeout` 会显示绿色「安装完成 / 拉取完成」，是假成功；
@@ -6596,4 +6596,64 @@ for _, it := range items { // 按原顺序各留前 20 条
     if it.Read && readKept < attentionMaxItems { kept = append(kept, it); readKept++ }
     if !it.Read && unreadKept < attentionMaxItems { kept = append(kept, it); unreadKept++ }
 }
+```
+## 场景：自动安装的进程环境、conc / desi 越界跳过与实时日志、二进制上传更新包（v4.0.5，#189 #190）
+
+### 1. Scope / Trigger
+- 自动安装依赖（`service/dependency_auto_install.go` 的 `InstallAutoDependency`）报「安装失败: 未知错误」，依赖管理里手动安装正常。
+- conc / desi 序号越界整批失败、conc 运行中没有实时日志（#190）。
+- 二进制部署新增 `POST /api/v1/system/update/upload`（#189）。
+
+### 2. Signatures
+- `InstallAutoDependency(candidate *AutoInstallCandidate, envVars map[string]string) AutoInstallResult`：envVars **只读**（Python 版本、go 的 9 个 `GO*` 键），不整份进安装进程。
+- `resolveTaskAccountSelections(envVars, envName, accountSpec) (selections []taskAccountSelection, skipped []string, err error)`；`taskAccountModeNotice(plan, total, selections, skipped)`。
+- `POST /system/update/upload`（`RequireAdmin`，multipart）：`file`、`password`、`totp_code`。成功回 `{message, data: <panelUpdater 快照>}`，之后与在线更新同一套 `GET /system/update-status`。
+- `downloadBinaryUpdateAsset` 停滞检测：包级变量 `binaryUpdateDownloadStallTimeout`（60s，测试可改短），总超时仍 20 分钟。
+
+### 3. Contracts
+- 自动安装进程环境与手动安装同口径：pip `append(PipInstallEnv(AppendProxyEnv(os.Environ()), CurrentPipMirror()), "TMPDIR=/tmp")`；npm 用 `NewNpmInstallCommand` 自带的 Env（不再覆盖）；go `AppendProxyEnv(os.Environ())` + envVars 里非空的 `GOPROXY GOPRIVATE GONOSUMDB GONOPROXY GOSUMDB GOFLAGS GOPATH GOMODCACHE GOINSECURE`。
+- 安装失败且**没有任何输出**：`Error` = 「安装命令未能运行：<err>」（没跑起来，如 E2BIG）或「安装命令没有任何输出就退出了：exit status N」。「未知错误」只剩 Error 为空这一种兜底。
+- 序号口径不变：只数已启用变量、按环境变量页顺序（与青龙一致）。超出总数的序号进 `skipped`，并在 `[按账号并发]` / `[指定账号]` 那一行末尾写「第 6 个超出范围已跳过（禁用或删除的账号不计入序号）」，不新增前缀；跳过的超过 20 个写成区间 `6-99999`，不按区间长度循环。
+- conc 与其它模式一样建 TinyLog、设 `req.LogID`（`SuppressLiveOutput` 字段已删除）；执行记录落库有完整内容。
+- 上传更新：先收完文件（边写边算 SHA-256，`http.MaxBytesReader` 300 MiB + 1 MiB），再依次：身份（`verifySecuritySwitchIdentity`，与安全开关共用失败锁定）→ 部署形态（Watchtower / 容器 / Magisk 拒绝）→ `fetchLatestPanelRelease` → `buildPanelUpdatePlanForRelease` 必须是 binary → 哈希 == 本机平台资产 digest → `panelUpdater.begin` → 审计 → 后台 `executeUploadedBinaryPanelUpdate`（从解压开始，复用 `applyBinaryPanelUpdateArchive`）。落盘名取 `plan.AssetName`，不用上传时的文件名。
+
+### 4. Validation & Error Matrix
+| 条件 | 结果 |
+|---|---|
+| 序号写法错误（非数字、0、`1-3-5`） | 「无效的账号序号: x」，整批不跑 |
+| 序号全部超出（总数 5 写 `7-9`、`6-max`） | 「第 7、8、9 个账号不存在，当前只有 5 个已启用账号」 |
+| 部分超出（总数 5 写 `4-6`） | 跑 4、5，说明行写跳过 6 |
+| 上传：密码空 / 错 / 2FA 错 / 锁定 | 400 `password_required` / `invalid_password` / `invalid_totp`、429 `too_many_attempts` |
+| 上传：Docker / Magisk / 非 binary 方案 | 400，写明各自的更新方式 |
+| 上传：取不到 Release | 400，提示可在「系统设置 → 网络」填 GitHub Token |
+| 上传：哈希不一致 | 400「上传的文件与最新版 vX 的 <资产名> 校验值不一致…」 |
+| 上传：超过上限 | 413 |
+| 已有更新在进行 | 409（网页上传前先查 update-status，running / restarting 时直接提示，不传文件） |
+| 在线下载 60 秒没有新数据 | 失败「下载更新包超过 60 秒没有收到数据，已中止」，提示加速源或上传 |
+所有被拒分支都删掉临时文件 `.panel-update-upload-*.part`。
+
+### 5. Good / Base / Bad Cases
+- Good：任务变量里有一条 200 KiB 的 Cookie，`PIL` 缺失 → 自动装 pillow 成功、重跑。
+- Base：总数 5、`conc CK 4-6` → 4、5 两个进程，实时日志看得到 `[CK#4]`、`[CK#5]`。
+- Bad：中间第 3 个账号禁用后，`1-5` 跑的是原来的 1、2、4、5、6（序号前移）——这是「只数已启用」口径的固有结果，用户选择保留。
+
+### 6. Tests Required
+- `service/dependency_auto_install_linux_test.go`（linux）：envVars 带 200 KiB 值，假 pip3 / 假 go 安装成功（旧代码 `Success:false, Error:""`）。
+- `service/dependency_auto_install_env_test.go`：安装进程环境不含任务专有键；带 GOPROXY；空输出时 Error 含 err 原文。
+- `service/script_runner_account_skip_test.go`：越界跳过、全部越界报错文案、`6-max`、超长区间不循环、conc 经 `OnTaskExecuting → RunTask` 建 TinyLog 且执行记录有各账号输出。
+- `handler/system_update_upload_test.go`：Docker 被拒且不请求 Release、密码错误、取不到 Release、哈希不一致删文件、一致时进入解压。
+- `handler/system_update_digest_test.go` `TestDownloadBinaryUpdateAssetAbortsWhenStalled`：写一点后卡住，很快返回停滞错误并删半截文件。
+
+### 7. Wrong vs Correct
+#### Wrong
+```go
+cmd.Env = buildEnvSlice(envVars) // os.Environ() + 全部任务变量：变量一大 execve 直接 E2BIG，pip 一行输出都没有
+// ...
+return AutoInstallResult{Error: strings.TrimSpace(logText)} // 空输出 → 调用方落到「未知错误」
+```
+#### Correct
+```go
+cmd.Env = append(PipInstallEnv(AppendProxyEnv(os.Environ()), CurrentPipMirror()), "TMPDIR=/tmp") // 与手动安装同口径
+// 脚本自己的任务变量走 env.json（buildBootstrapProcessEnv 只放 PATH/HOME 等），所以脚本能跑、安装进程也要同样克制
+if errorText == "" { errorText = "安装命令未能运行：" + err.Error() }
 ```
