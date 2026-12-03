@@ -6657,3 +6657,61 @@ cmd.Env = append(PipInstallEnv(AppendProxyEnv(os.Environ()), CurrentPipMirror())
 // 脚本自己的任务变量走 env.json（buildBootstrapProcessEnv 只放 PATH/HOME 等），所以脚本能跑、安装进程也要同样克制
 if errorText == "" { errorText = "安装命令未能运行：" + err.Error() }
 ```
+
+## 场景：排队中的任务可停止（取消排队）、跳过休眠期间错过的定时（v4.0.6，#191）
+
+### 1. Scope / Trigger
+- 排队中的任务停不掉：单个停止只改库里的 status，请求还留在 `SchedulerV2.taskQueue`（channel）里，轮到时照样执行；批量停止直接跳过排队中的任务。
+- 笔记本休眠唤醒后一批任务集中补跑、集中失败：robfig/cron v3 的 `run()` 在定时器迟到时把所有 `Next <= now` 的条目各补跑一次。
+
+### 2. Signatures
+- `(*SchedulerV2).CancelQueued(taskID uint)`：作废该任务此刻已排上（含随机延迟中）的全部请求；调度器为 nil 安全返回。
+- `ExecutionRequest.queueSeq uint64`：首次 `Enqueue` 时从 `SchedulerV2.enqueueSeq`（atomic）领号，随机延迟重新入队**沿用原号**。
+- `isQueuedRequestCanceled(req)`：`req.queueSeq != 0 && req.queueSeq <= cancelCutoff[taskID]`。
+- `handler.stopTaskNow(task *model.Task) (message string, acted bool)`：单个停止与批量停止共用。
+- `isMissedCronFire(schedule cron.Schedule, firedAt time.Time) bool`；`missedCronFireTolerance = 60s`；`SkipReasonMissedSchedule`。
+- 系统配置 `skip_missed_schedules`（bool，tasks 组，默认 true，排在 `cleanup_leftover_processes` 之后）。
+
+### 3. Contracts
+- 作废不扫 channel：`CancelQueued` 记「此刻的发号值」为截止线（只增不减），worker 取到请求后、随机延迟判定前检查，作废就丢弃并 `continue`；`EnqueueDelayed` 到期重新入队前同样检查。丢弃时**不调** `releaseQueuedTaskStatus`（状态由停止接口结算，截止线之后可能已有新的合法排队）。
+- `stopTaskNow` 顺序：只在快照是排队中 / 运行中或库里有 PID 时才 `CancelQueued`，且必须在 `executor.StopTask` **之前**（反过来，「停执行器后、作废前」被取走的重复请求会照样开跑）。快照空闲时不作废：并发的 RunNow / cron 回调是先入队、后写排队中，作废掉会让任务卡在排队中。
+- 排队中、执行器未认领、无 PID → 取消排队：`UPDATE ... WHERE status = 排队中` 写回 `ResolveTaskInactiveStatus`（带待禁用标记的落回禁用），**不改 `last_run_status`、不写 task_log**，message「已取消排队」。运行中照旧记已终止，message「任务已停止」。
+- 补跑判定无状态，放在 cron 回调最开头、读库之前：`schedule.Next(firedAt - 60s).After(firedAt)` 即「最近 60 秒窗口内没有计划时间点」= 迟到补跑。开关开时不入队、不改 status，只 `recordSkippedTrigger(SkipReasonMissedSchedule)`。只管任务自己的 cron 条目；定时停止、订阅拉取、定时备份不受影响。
+- Magisk 常驻 `noSuspend` wake_lock，服务器 / NAS 不休眠，正常部署不会触发跳过。
+
+### 4. Validation & Error Matrix
+| 条件 | 结果 |
+|---|---|
+| 停止排队中的任务 | 回空闲 / 禁用，上次结果不变，无日志，「已取消排队」 |
+| 停止运行中的任务 | 原流程，上次结果已终止，「任务已停止」；顺带作废后面排着的重复请求 |
+| 停止空闲任务 | 「任务未在运行」，什么都不改，也不作废请求 |
+| 批量 stop | 排队中 + 运行中都处理并计数，空闲 / 禁用跳过 |
+| 定时准点（晚几百毫秒到 60 秒内） | 照常入队 |
+| 每天 03:00 的任务 08:00 才触发、开关开 | 跳过并记原因 |
+| 同上、开关关 | 补跑一次（旧行为） |
+| 每秒 / 每分钟级任务 | 窗口里总有计划点，永不跳过 |
+
+### 5. Good / Base / Bad Cases
+- Good：挂起面板进程越过计划时间 75 秒后恢复（Windows `NtSuspendProcess` 实测），开关开 → 无日志、记跳过原因；开关关 → 补跑 1 次。
+- Base：max_concurrent_tasks=1 时批量运行 4 个任务，单行停一个、批量停一个排队中的，二者都没有新日志，第 4 个照常执行。
+- Bad：停止接口只改库里的 status 而不作废队列请求——列表显示空闲，几秒后任务自己跑起来。
+
+### 6. Tests Required
+- `service/scheduler_v2_cancel_queued_test.go`：取消后 worker 不执行；取消之后再入队的照常执行；随机延迟中取消不再入队；`isMissedCronFire` 准点 / 迟到 / 秒级 / 每 5 分钟；开关关时回调照常入队。
+- `handler/task_stop_queued_test.go`：停止排队中任务后 status 回空闲、last_run_status 不变、无 task_log、message「已取消排队」；批量停止覆盖排队中；禁用任务手动运行排队后取消落回禁用。
+
+### 7. Wrong vs Correct
+#### Wrong
+```go
+// 只改库：channel 里的请求还在，worker 轮到时 OnTaskScheduled 又把它改成运行中
+database.DB.Model(&task).Updates(map[string]interface{}{"status": inactiveStatus, "last_run_status": model.RunAborted})
+```
+#### Correct
+```go
+if inFlight || hasRecordedPID {
+	scheduler.CancelQueued(taskID) // 先作废队列里的请求，再停执行器
+}
+// 排队中且执行器没认领：只把状态放回去，这次根本没执行，不碰 last_run_status
+database.DB.Model(&model.Task{}).Where("id = ? AND status = ?", taskID, model.TaskStatusQueued).
+	Update("status", service.ResolveTaskInactiveStatus(task))
+```
