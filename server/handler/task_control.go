@@ -3,6 +3,7 @@ package handler
 import (
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -222,26 +223,63 @@ func (h *TaskHandler) Stop(c *gin.Context) {
 		return
 	}
 
-	stopped := false
-	if executor := service.GetTaskExecutor(); executor != nil {
-		stopped = executor.StopTask(uint(taskID))
-	}
-	if !stopped {
-		if scheduler := service.GetScheduler(); scheduler != nil {
-			stopped = scheduler.StopRunningTask(uint(taskID))
-		}
-	}
+	message, _ := stopTaskNow(&task)
+	response.Success(c, gin.H{"message": message})
+}
+
+// stopTaskNow 是单个停止（Stop）与批量停止（Batch 的 stop）共用的停止流程，返回给用户看的结果文案，
+// 以及这次是否真的做了停止（取消排队或结束执行；批量停止据此计数）。
+// 两边原来各写一份，批量那份漏了排队中的任务（issue #191 就是这么来的），所以合成一个。
+func stopTaskNow(task *model.Task) (string, bool) {
+	taskID := task.ID
 
 	hasRecordedPID := task.PID != nil && *task.PID > 0
 	inFlight := task.Status == model.TaskStatusQueued || task.Status == model.TaskStatusRunning
+
+	// 先作废调度器里这个任务所有已经排上的请求（含随机延迟中的）：
+	// 排队中的任务不作废的话，请求还留在队列里，worker 轮到时照样执行；
+	// 运行中的任务顺带作废它后面排着的重复请求。之后新入队的请求不受影响。
+	// 必须在 executor.StopTask 之前作废：反过来的话，「停执行器之后、作废之前」被 worker 取走的重复请求会照样开跑。
+	// 只在快照是排队中 / 运行中（或库里记着 PID）时才作废：快照是空闲时，若恰好有并发的 RunNow / cron 回调
+	// 已经入队（它们先入队、后把状态写成排队中），作废掉那条请求后这里却回「任务未在运行」，
+	// 随后状态被写成排队中、再没有请求来结算，任务会一直卡在排队中。那次运行是停止之后才发起的，照常执行才对。
+	if inFlight || hasRecordedPID {
+		if scheduler := service.GetSchedulerV2(); scheduler != nil {
+			scheduler.CancelQueued(taskID)
+		}
+	}
+
+	stopped := false
+	if executor := service.GetTaskExecutor(); executor != nil {
+		stopped = executor.StopTask(taskID)
+	}
+	if !stopped {
+		if scheduler := service.GetScheduler(); scheduler != nil {
+			stopped = scheduler.StopRunningTask(taskID)
+		}
+	}
+
 	if !stopped && !hasRecordedPID && !inFlight {
 		// 没在排队、没在运行，也没有任何可停的进程：什么都不改，直接告诉调用方。
 		// 原来这里照样往下走，把 last_run_status 写成「已终止」—— 网页只在运行中才显示停止按钮，
 		// 可开放 API / MCP 的 stop_task 能对任意 id 调，一调空闲任务的「上次结果」就被改掉了。
 		// 上面两个 Stop 调用在没有登记进程时只是查一下（不打标记、不杀进程），先调它们没有副作用；
 		// 登记着进程、或者库里记着 PID 的，照旧走下面的完整停止流程，排队中 / 运行中的语义都不变。
-		response.Success(c, gin.H{"message": "任务未在运行"})
-		return
+		return "任务未在运行", false
+	}
+
+	if task.Status == model.TaskStatusQueued && !stopped && !hasRecordedPID {
+		// 取消排队：执行器里没有这次执行、库里也没有 PID，说明它还只是队列里的一条请求，上面已经作废了。
+		// 这次根本没执行，所以不改 last_run_status、不写 task_log，只把状态放回空闲；
+		// 禁用任务被手动运行后排队（带待禁用标记），ResolveTaskInactiveStatus 会让它落回禁用。
+		// UPDATE 带上 status = 排队中：worker 恰好在作废之前取走了请求、执行器还没来得及登记的那一小段窗口里，
+		// 任务会照常开跑并被改成运行中，这里不去覆盖它 —— 列表如实显示运行中，用户可以再停一次。
+		if err := database.DB.Model(&model.Task{}).
+			Where("id = ? AND status = ?", taskID, model.TaskStatusQueued).
+			Update("status", service.ResolveTaskInactiveStatus(task)).Error; err != nil {
+			log.Printf("任务 %d 取消排队时写回状态失败: %v", taskID, err)
+		}
+		return "已取消排队", true
 	}
 
 	// #159 修复 B：执行器认领了这次停止（stopped 为真），就已经对整组发过 SIGTERM、安排了 5 秒后的 SIGKILL，
@@ -251,13 +289,13 @@ func (h *TaskHandler) Stop(c *gin.Context) {
 	// 唯一的差异：允许多实例的任务一份在面板里跑、另一份同时由 ddp task run 跑着时，这里只停面板那份（以前两份都杀）。
 	if !stopped && hasRecordedPID {
 		// 兜底停孤儿 PID 前也打"手动停止"标记，覆盖进程未被内存追踪的场景。
-		service.MarkManualStop(uint(taskID))
+		service.MarkManualStop(taskID)
 		service.TerminateProcessByPid(*task.PID)
 	}
 
-	inactiveStatus := service.ResolveTaskInactiveStatus(&task)
+	inactiveStatus := service.ResolveTaskInactiveStatus(task)
 	abortRunStatus := model.RunAborted
-	database.DB.Model(&task).Updates(map[string]interface{}{
+	database.DB.Model(task).Updates(map[string]interface{}{
 		"status":          inactiveStatus,
 		"last_run_status": abortRunStatus,
 		"pid":             gorm.Expr("NULL"),
@@ -279,13 +317,13 @@ func (h *TaskHandler) Stop(c *gin.Context) {
 			"ended_at": now,
 			"duration": duration,
 		})
-		database.DB.Model(&task).Updates(map[string]interface{}{
+		database.DB.Model(task).Updates(map[string]interface{}{
 			"last_run_status":   abortRunStatus,
 			"last_running_time": duration,
 		})
 	}
 
-	response.Success(c, gin.H{"message": "任务已停止"})
+	return "任务已停止", true
 }
 
 func (h *TaskHandler) Enable(c *gin.Context) {

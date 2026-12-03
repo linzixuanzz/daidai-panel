@@ -42,6 +42,10 @@ type ExecutionRequest struct {
 	// taskLog / tinyLog 由 OnTaskExecuting 准备、交给 RunTask 使用，只在包内流转。
 	taskLog *model.TaskLog
 	tinyLog *TinyLog
+
+	// queueSeq 是首次 Enqueue 时分配的入队序号（从 1 起单调递增，0 表示还没入过队）。
+	// 随机延迟重新入队时沿用原号，CancelQueued 靠它判断「这条请求是不是在取消之前排上的」。
+	queueSeq uint64
 }
 
 type ExecutionResult struct {
@@ -98,6 +102,14 @@ type SchedulerV2 struct {
 	// resizeCh 负责把「并发数被调小」的消息推给空闲 worker——
 	// 它们本来一直阻塞在 taskQueue 上，不叫醒就发现不了自己已经超编。
 	resizeCh chan struct{}
+
+	// 取消排队（issue #191）：不去 channel 里翻找、摘除请求，而是给每条请求一个入队序号，
+	// 取消时记下该任务此刻的序号截止线，序号不超过截止线的请求在 worker 取到 / 延迟到期时一律丢弃。
+	// enqueueSeq 是全局递增的序号发号器；cancelCutoff 记 taskID -> 截止线，只增不减。
+	// 条目数最多等于被停止过的任务数，不需要清理；任务 id 被复用时，新任务的请求序号一定更大，不会被误伤。
+	enqueueSeq   atomic.Uint64
+	cancelLock   sync.Mutex
+	cancelCutoff map[uint]uint64
 }
 
 func NewSchedulerV2(config SchedulerConfig, handler SchedulerEventHandler) *SchedulerV2 {
@@ -122,6 +134,7 @@ func NewSchedulerV2(config SchedulerConfig, handler SchedulerEventHandler) *Sche
 		handler:      handler,
 		runningTasks: make(map[uint][]int64),
 		resizeCh:     make(chan struct{}, workerResizeSignalBuffer),
+		cancelCutoff: make(map[uint]uint64),
 	}
 
 	return s
@@ -332,6 +345,13 @@ func (s *SchedulerV2) worker(id int) {
 			if s.stopped.Load() {
 				return
 			}
+			// 排队期间被用户停止（取消排队）的请求：直接丢弃，不占并发槽位。
+			// 刻意不调 releaseQueuedTaskStatus：任务状态已由停止接口结算，
+			// 截止线之后也可能已经有新的合法排队，这里再改状态会把它冲掉。
+			if s.isQueuedRequestCanceled(req) {
+				log.Printf("任务 %d 的排队请求已被取消，本次不执行", req.TaskID)
+				continue
+			}
 			// 随机延迟必须在占用并发槽位之前完成，否则 max_concurrent_tasks 会被空等吃满。
 			if s.deferForExecutionDelay(req) {
 				continue
@@ -452,12 +472,52 @@ func (s *SchedulerV2) Enqueue(req *ExecutionRequest) error {
 		return fmt.Errorf("scheduler stopped")
 	}
 
+	// 首次入队才发号；随机延迟到期重新入队时沿用原号，
+	// 否则「延迟期间被取消」的请求换了新号就会越过截止线，取消失效。
+	// 必须在送进 channel 之前写好：送进去之后 worker 随时可能读它。
+	if req != nil && req.queueSeq == 0 {
+		req.queueSeq = s.enqueueSeq.Add(1)
+	}
+
 	select {
 	case s.taskQueue <- req:
 		return nil
 	default:
 		return fmt.Errorf("task queue is full")
 	}
+}
+
+// CancelQueued 作废该任务此刻已经排上（含正在随机延迟中）的全部请求，之后新入队的请求不受影响。
+// 做法是记下当前的入队序号作为截止线：序号不超过截止线的请求，worker 取到时 / 延迟到期时直接丢弃。
+// 只负责调度器内存里的请求，不改任务状态，状态由调用方（停止接口）结算。
+// worker 已经取走请求、还没交给执行器登记的那一小段窗口不在它的管辖内：那次执行会照常开跑，用户可以再停一次。
+func (s *SchedulerV2) CancelQueued(taskID uint) {
+	if s == nil || taskID == 0 {
+		return
+	}
+
+	cutoff := s.enqueueSeq.Load()
+	s.cancelLock.Lock()
+	// 测试里有直接构造的 SchedulerV2（没走 NewSchedulerV2），这里按需补建 map。
+	if s.cancelCutoff == nil {
+		s.cancelCutoff = make(map[uint]uint64)
+	}
+	if cutoff > s.cancelCutoff[taskID] {
+		s.cancelCutoff[taskID] = cutoff
+	}
+	s.cancelLock.Unlock()
+}
+
+// isQueuedRequestCanceled 判断这条排队请求是否已被 CancelQueued 作废。
+// 没有入队序号的请求（没经过 Enqueue 的）一律视为有效。
+func (s *SchedulerV2) isQueuedRequestCanceled(req *ExecutionRequest) bool {
+	if s == nil || req == nil || req.queueSeq == 0 {
+		return false
+	}
+
+	s.cancelLock.Lock()
+	defer s.cancelLock.Unlock()
+	return req.queueSeq <= s.cancelCutoff[req.TaskID]
 }
 
 // EnqueueDelayed 等待 delay 后重新入队；等待期间调度器被关停则直接放弃。
@@ -478,6 +538,11 @@ func (s *SchedulerV2) EnqueueDelayed(delay time.Duration, reqFunc func() *Execut
 
 		req := reqFunc()
 		if req == nil {
+			return
+		}
+		// 延迟期间被取消排队的请求不再入队；同 worker 里的丢弃一样，不动任务状态。
+		if s.isQueuedRequestCanceled(req) {
+			log.Printf("任务 %d 的排队请求在随机延迟期间已被取消，不再入队", req.TaskID)
 			return
 		}
 		if err := s.Enqueue(req); err != nil {
@@ -507,6 +572,28 @@ func releaseQueuedTaskStatus(req *ExecutionRequest) {
 // SkipReasonSingleInstance 是「上一次还在跑、本次触发被多实例闸门拦下」的原因文案。
 // 面板列表、任务详情和文档都引用这句话，改动时要一起改。
 const SkipReasonSingleInstance = "上一次执行仍在进行中，且该任务未开启「允许多实例」，本次触发没有执行"
+
+// SkipReasonMissedSchedule 是「计划时间点落在休眠 / 暂停期间、恢复后不补跑」的原因文案（issue #191）。
+const SkipReasonMissedSchedule = "计划时间在设备休眠或面板暂停期间已错过，本次没有补跑"
+
+// missedCronFireTolerance 是判断「定时触发迟到了」的容差。
+// robfig/cron 的定时器在正常情况下只会晚几毫秒到几百毫秒；系统负载高、GC、数据库短暂卡顿
+// 也可能再拖几秒。60 秒足够把这些正常抖动全部算作准点，又远小于休眠 / 进程暂停造成的延误
+// （通常是几分钟到几小时）。也不能再大：每分钟一次的任务，容差超过 60 秒就怎么都判不出迟到了。
+const missedCronFireTolerance = 60 * time.Second
+
+// isMissedCronFire 判断这次 cron 回调是不是休眠 / 暂停 / 时钟前跳之后的迟到补跑。
+//
+// robfig/cron v3 的 run() 在定时器迟到时，会把所有 Next <= now 的条目各补跑一次。
+// 判定不需要任何状态：从「现在往前推一个容差」开始找下一个计划时间点，
+// 如果它比现在还晚，说明最近一个容差窗口里根本没有计划时间点，这次触发只能是迟到的补跑。
+// 秒级任务（每秒 / 每几秒）窗口里总有计划时间点，永远不会被误判。
+func isMissedCronFire(schedule cron.Schedule, firedAt time.Time) bool {
+	if schedule == nil {
+		return false
+	}
+	return schedule.Next(firedAt.Add(-missedCronFireTolerance)).After(firedAt)
+}
 
 // recordSkippedTrigger 把「到点了但这次没执行」的原因记在任务行上。
 //
@@ -593,6 +680,16 @@ func (s *SchedulerV2) AddJob(task *model.Task) error {
 		}
 
 		entryID := s.cron.Schedule(schedule, cron.FuncJob(func() {
+			// 先判是不是休眠 / 暂停之后迟到的补跑（issue #191），放在读库之前：
+			// 唤醒那一刻往往一批任务同时补跑，没必要先把它们各读一遍库。
+			firedAt := time.Now()
+			if isMissedCronFire(schedule, firedAt) && model.GetRegisteredConfigBool("skip_missed_schedules") {
+				log.Printf("任务 %d 本次定时触发被跳过：%s", taskID, SkipReasonMissedSchedule)
+				// 不入队、不改 status，只在任务上留一条跳过原因，任务详情里能看到。
+				recordSkippedTrigger(&ExecutionRequest{TaskID: taskID}, SkipReasonMissedSchedule)
+				return
+			}
+
 			var t model.Task
 			database.DB.First(&t, taskID)
 			req := &ExecutionRequest{

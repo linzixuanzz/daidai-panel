@@ -1043,7 +1043,7 @@ panel.add_or_update_env(
         auth: 'jwt',
         bodyParams: [
           { name: 'ids', type: 'array', required: true, description: '任务 ID 数组', example: '[12,13]' },
-          { name: 'action', type: 'string', required: true, description: 'enable（启用）/ disable（禁用）/ delete（删除，连同执行日志）/ run（立即运行）/ stop（停止运行中的任务）/ pin（置顶）/ unpin（取消置顶）。取值区分大小写，也不去首尾空格；不在上面列表里的 action（如 Delete、RUN）不报错、什么都不做，但仍按查到的任务计入 count，message 里原样带出它（如「批量Delete: 1 个任务」）', example: 'delete' },
+          { name: 'action', type: 'string', required: true, description: 'enable（启用）/ disable（禁用）/ delete（删除，连同执行日志）/ run（立即运行）/ stop（停止运行中的任务、取消排队中的任务，都计入 count；空闲或禁用的任务跳过、不计入）/ pin（置顶）/ unpin（取消置顶）。取值区分大小写，也不去首尾空格；不在上面列表里的 action（如 Delete、RUN）不报错、什么都不做，但仍按查到的任务计入 count，message 里原样带出它（如「批量Delete: 1 个任务」）', example: 'delete' },
           { name: 'delete_scripts', type: 'boolean', description: '是否同时删除脚本，只在 action=delete 时生效，其它 action 带了也会被忽略（响应里不会出现 scripts）。必须是 JSON bool：传成字符串 "true" 会让整个请求绑定失败，返回 400「请求参数错误」，任务也不会被删', example: 'true' },
           { name: 'confirm_script_paths', type: 'array', description: '确认要删除的脚本路径列表，只能收窄范围。不传或传 null：删除服务端判定为可删的全部脚本；传了：只删与列表中某一项完全相等（大小写敏感）的路径，其余可删项保留并标 not_confirmed；传 []：一个都不删。请原样回传预览接口给的 path', example: '["ops/clean.sh"]' },
         ],
@@ -1177,12 +1177,12 @@ panel.add_or_update_env(
         method: 'PUT',
         path: '/api/tasks/:id/stop',
         title: '停止任务',
-        description: '停止排队中或正在运行的任务，需要 operator 及以上角色。停止时先给任务的整个进程组发 SIGTERM，5 秒后仍未退出再强制结束；接口立即返回。停止后按启用开关回到空闲或禁用，上次结果记为已终止。任务没在排队或运行（也没有残留进程）时返回 200 与「任务未在运行」，不改任何字段，上次结果也保持原样。任务不存在返回 404。',
+        description: '停止排队中或正在运行的任务，需要 operator 及以上角色，接口立即返回。排队中、还没开跑的任务：取消排队，这次不再执行，状态按启用开关回到空闲或禁用，上次结果保持原样、不产生执行日志，返回「已取消排队」。正在运行的任务：先给任务的整个进程组发 SIGTERM，5 秒后仍未退出再强制结束，状态按启用开关回到空闲或禁用，上次结果记为已终止，返回「任务已停止」。任务没在排队或运行（也没有残留进程）时返回 200 与「任务未在运行」，不改任何字段，上次结果也保持原样。任务不存在返回 404。',
         auth: 'jwt',
         pathParams: [{ name: 'id', type: 'integer', required: true, description: '任务 ID' }],
         responseExample: JSON.stringify({ message: '任务已停止' }, null, 2),
         responseFields: [
-          { name: 'message', type: 'string', description: '一般为「任务已停止」；任务没在排队或运行时为「任务未在运行」' },
+          { name: 'message', type: 'string', description: '运行中的任务为「任务已停止」；排队中、还没开跑的任务为「已取消排队」；任务没在排队或运行时为「任务未在运行」' },
         ],
       },
       {

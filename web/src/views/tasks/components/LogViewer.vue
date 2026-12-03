@@ -75,6 +75,9 @@ const wrap = ref(true)
 const RENDER_WINDOW_CHUNKS = 50
 const MAX_RENDERED_LINES = RENDER_WINDOW_CHUNKS * TERMINAL_RENDER_CHUNK_SIZE
 const renderWindowExpanded = ref(false)
+// 按账号过滤（v4.0.6，issue #191）：conc 每行带 `[变量名#序号] ` 前缀，选中某个序号只看该账号的行。
+// null = 全部。只在新会话（打开弹窗 / 换任务）时复位，重连、跑完后重拉完整日志都保留用户的选择。
+const accountFilter = ref<number | null>(null)
 const { dialogFullscreen } = useResponsive()
 let eventSource: EventStreamConnection | null = null
 let pendingSseChunks: string[] = []
@@ -153,20 +156,41 @@ const hasLogs = computed(() => {
   return !logBuffer.isEmpty
 })
 
+// 出现过的账号序号；缓冲区没出现新序号时返回同一个数组，不会白白触发过滤条重渲染
+const accountTags = computed(() => {
+  void logRevision.value
+  return logBuffer.accountTags()
+})
+
+// 实际生效的过滤：至少 2 个序号才显示过滤条；序号暂时不在了（跑完后重拉完整日志、正文刚被清空）
+// 就先按「全部」显示，免得过滤条藏起来了正文却还被过滤、用户没法切回去。
+const activeAccountFilter = computed(() => {
+  const tag = accountFilter.value
+  if (tag === null || accountTags.value.length < 2 || !accountTags.value.includes(tag)) return null
+  return tag
+})
+
 const renderChunks = computed(() => {
   void logRevision.value
-  return logBuffer.visibleChunks(activeRenderWindow.value)
+  return logBuffer.visibleChunks(activeRenderWindow.value, activeAccountFilter.value)
 })
 
 const omittedLineCount = computed(() => {
   void logRevision.value
-  return logBuffer.omittedLineCount(activeRenderWindow.value)
+  return logBuffer.omittedLineCount(activeRenderWindow.value, activeAccountFilter.value)
 })
 
 const pendingLineHtml = computed(() => {
   void logRevision.value
-  return logBuffer.pendingLineHtml()
+  return logBuffer.pendingLineHtml(activeAccountFilter.value)
 })
+
+function selectAccountFilter(tag: number | null) {
+  if (accountFilter.value === tag) return
+  accountFilter.value = tag
+  // 换过滤后正文整个换了一份，跟随中就贴到最新，暂停时由 useLogAutoFollow 自己判定不动
+  follow.onContentChange()
+}
 
 const lineCount = computed(() => {
   void logRevision.value
@@ -338,6 +362,8 @@ async function startStream(isReconnect = false) {
     // 等日志的轮询次数同理，只在一次会话内累计
     waitingPollCount = 0
     waitingSwitchedToStream = false
+    // 新会话（打开弹窗 / 换任务）过滤复位为「全部」；重连不复位，用户正盯着某个账号
+    accountFilter.value = null
     // 运行态先「未判定」：正文此刻为空，先停在顶部，等收到第一个信号再定性为运行/未运行。
     // 用 begin(false) 而不是 end()：begin(false) 会把 following 明确重置为 false，
     // 避免沿用上一次查看留下的跟随态（end() 只冻结、不重置 following）。
@@ -552,6 +578,8 @@ async function loadLatestOnly() {
   // 避免这里读到一份旧快照（TTL 之外还多一道保险）。
   dropPrefetchedLatestLog()
   resetLogOutput()
+  // 一次性拉取也是新会话，过滤复位为「全部」
+  accountFilter.value = null
   done.value = true
   error.value = null
   emptyMessage.value = null
@@ -1085,6 +1113,28 @@ function handleClose() {
     </template>
 
     <div class="viewer-body" :class="fontSizeClass">
+      <!-- 按账号过滤（v4.0.6，issue #191）：conc 输出里出现 ≥2 个不同序号才显示。
+           桌面端按钮换行排，最多约两行高，序号再多（如 20 个账号）就在条内纵向滚动；
+           移动端（≤768px）单行横向滑动。复制 / 下载仍是完整日志。 -->
+      <div v-if="accountTags.length >= 2" class="viewer-account-filter" role="group" aria-label="按账号过滤日志">
+        <span class="viewer-account-filter-label">账号</span>
+        <button
+          type="button"
+          class="viewer-account-chip"
+          :class="{ 'viewer-account-chip--active': activeAccountFilter === null }"
+          :aria-pressed="activeAccountFilter === null"
+          @click="selectAccountFilter(null)"
+        >全部</button>
+        <button
+          v-for="tag in accountTags"
+          :key="tag"
+          type="button"
+          class="viewer-account-chip"
+          :class="{ 'viewer-account-chip--active': activeAccountFilter === tag }"
+          :aria-pressed="activeAccountFilter === tag"
+          @click="selectAccountFilter(tag)"
+        >#{{ tag }}</button>
+      </div>
       <div ref="logContainerRef" class="viewer-log dd-log-surface" v-loading="loading">
         <div v-if="error" class="viewer-message viewer-message--error">
           <el-icon :size="22"><Warning /></el-icon>
@@ -1460,6 +1510,66 @@ html[data-dd-motion="rich"] .status-orb-ripple {
   }
 }
 
+// 按账号过滤条（v4.0.6，issue #191）：夹在头部分隔线与日志区之间，底色、边线与底部状态栏同一套。
+// 桌面按钮换行排，最多两行高，再多就在条内纵向滚动，不会把日志区挤没；移动端见下方媒体查询改成单行横滑。
+.viewer-account-filter {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  max-height: 66px;
+  overflow-y: auto;
+  padding: 7px 22px;
+  border-bottom: 1px solid var(--viewer-border-soft, var(--el-border-color-light));
+  background: color-mix(in srgb, var(--el-fill-color-lighter) 60%, transparent);
+  flex-shrink: 0;
+}
+
+.viewer-account-filter-label {
+  flex-shrink: 0;
+  margin-right: 2px;
+  font-size: 12px;
+  color: var(--dd-text-3);
+}
+
+// 外观照头部 .tool-btn 缩一档：同样的边线、悬停与选中配色，高度 24px
+.viewer-account-chip {
+  flex-shrink: 0;
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid var(--viewer-border-soft, var(--el-border-color-light));
+  background: var(--dd-surface-solid);
+  color: var(--el-text-color-regular);
+  // 按钮角色：桌面 = control 档，≤768 自动换成移动端刻度
+  border-radius: var(--dd-radius-button);
+  font-size: 12px;
+  font-family: var(--dd-font-mono);
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    color var(--dd-motion-fast) var(--dd-ease-standard),
+    background-color var(--dd-motion-fast) var(--dd-ease-standard),
+    border-color var(--dd-motion-fast) var(--dd-ease-standard);
+
+  &:hover:not(.viewer-account-chip--active) {
+    color: var(--dd-accent-ink);
+    border-color: color-mix(in srgb, var(--dd-accent) 40%, var(--el-border-color-light));
+    background: color-mix(in srgb, var(--dd-accent) 6%, transparent);
+  }
+
+  &--active {
+    background: color-mix(in srgb, var(--dd-accent) 10%, transparent);
+    color: var(--dd-accent-ink);
+    border-color: color-mix(in srgb, var(--dd-accent) 40%, transparent);
+    font-weight: 600;
+  }
+
+  &:focus-visible {
+    outline: 2px solid color-mix(in srgb, var(--dd-accent) 60%, transparent);
+    outline-offset: 1px;
+  }
+}
+
 .viewer-log {
   flex: 1;
   min-height: 0;
@@ -1669,6 +1779,27 @@ html[data-dd-motion="rich"] .viewer-statusbar-item--live::before {
 
   .viewer-log {
     padding: 14px;
+  }
+
+  // 移动端过滤条改成单行横滑：20 个账号换行会占掉好几行日志区。
+  // 隐藏滚动条、overscroll-behavior-x 用 auto，与全局 .dd-scroll-row 同一口径（不加 -webkit-overflow-scrolling）。
+  .viewer-account-filter {
+    flex-wrap: nowrap;
+    max-height: none;
+    overflow-x: auto;
+    overflow-y: hidden;
+    overscroll-behavior-x: auto;
+    scrollbar-width: none;
+    padding: 6px 14px;
+
+    &::-webkit-scrollbar {
+      display: none;
+    }
+  }
+
+  .viewer-account-chip {
+    height: 28px;
+    padding: 0 11px;
   }
 
   .viewer-statusbar {

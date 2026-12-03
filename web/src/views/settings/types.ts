@@ -21,6 +21,9 @@ export interface SettingsConfigForm {
   // v3.3.6（#159）新增，直接放进「任务运行」卡：定时 / 手动任务主命令结束后清理留在后台的进程（服务端注册项同名，默认开）。
   // 标题、说明同样由卡片读服务端 schema，这里只是表单状态
   cleanup_leftover_processes: boolean
+  // v4.0.6（#191）新增：设备休眠 / 面板暂停期间错过的定时恢复后不补跑（服务端注册项同名，默认开）。
+  // 标题、说明由卡片读服务端 schema，这里只是表单状态
+  skip_missed_schedules: boolean
   auto_add_cron: boolean
   auto_del_cron: boolean
   default_cron_rule: string

@@ -1,4 +1,4 @@
-import { onActivated, onBeforeUnmount, onMounted, watch } from 'vue'
+import { onActivated, onBeforeUnmount, onDeactivated, onMounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useScriptWorkspaceActions } from './useScriptWorkspaceActions'
 import { useScriptWorkspaceBrowser } from './useScriptWorkspaceBrowser'
@@ -29,6 +29,11 @@ export function useScriptWorkspace() {
   })
 
   onActivated(() => {
+    // 脚本页被 keep-alive 缓存：Ctrl+S 监听必须跟着激活 / 失活挂摘，
+    // 否则离开脚本页后在任何页面按 Ctrl+S 都会保存脚本（v4.0.6，issue #191 同一个坑）。
+    // 同一个函数重复 addEventListener 是空操作，与 onMounted 那次叠加不会挂两份；
+    // 放在下面「跳过首次」判断之前，首次激活也照挂。
+    window.addEventListener('keydown', actions.handleKeyDown)
     if (skipInitialActivated) {
       skipInitialActivated = false
       return
@@ -65,6 +70,11 @@ export function useScriptWorkspace() {
     },
     { immediate: true }
   )
+
+  // 失活（切到别的页面、页面进了缓存）就摘掉，回来时由 onActivated 重新挂
+  onDeactivated(() => {
+    window.removeEventListener('keydown', actions.handleKeyDown)
+  })
 
   onBeforeUnmount(() => {
     window.removeEventListener('keydown', actions.handleKeyDown)

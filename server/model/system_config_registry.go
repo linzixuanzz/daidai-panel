@@ -212,6 +212,11 @@ var registeredSystemConfigSpecs = finalizeSystemConfigSpecs([]systemConfigSpec{
 	// ⚠️ APP 的系统设置页按 schema 渲染，这个开关会自动出现在 APP 里并能保存，所以说明文字必须对两端都适用，
 	// 不能写「仅网页端生效」之类的措辞。
 	newBoolConfig("cleanup_leftover_processes", "任务结束后清理残留进程", "true", "定时、手动任务的主命令结束后，结束它留在后台的进程（如 nohup、& 启动的），避免越积越多占用内存；开机任务不清理。需要常驻的进程请用 setsid nohup … & 启动，或关闭此项。可在侧栏『后台进程』查看仍在运行的进程", "tasks"),
+	// issue #191：笔记本休眠唤醒后，robfig/cron 会把休眠期间错过的定时各补跑一次，那一刻网络往往还没恢复，
+	// 一批任务一起失败、一起推失败通知。默认开：库里没有这一行时回落到 true。
+	// 只管任务自己的定时触发；定时停止、订阅定时拉取、定时备份不受影响。每次触发现读，不需要进 reloadRuntimeConfigKeys。
+	// APP 按 schema 渲染这个开关，说明文字要对两端都适用。
+	newBoolConfig("skip_missed_schedules", "跳过休眠期间错过的定时", "true", "设备休眠、面板进程被暂停或系统时间前跳期间错过的定时，恢复后不补跑，只在任务上记一条跳过原因；关闭则恢复后每个错过的定时补跑一次", "tasks"),
 	newEnumConfig(
 		"python_default_version",
 		"默认 Python 版本",

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onActivated, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Check, CopyDocument, Document, Refresh, Setting, Switch } from '@element-plus/icons-vue'
 import { configScriptApi } from '@/api/system'
@@ -142,6 +142,10 @@ function selectEditorEngine(next: EditorEngine) {
 // 所以「切走时在脚本页改了偏好」其实已经同步过了；这里仍然同步补读一次，
 // 兜的是「事件没派发」那条路径 —— 比如另一个标签页改的偏好、或者存储被外部清掉。
 onActivated(() => {
+  // Ctrl+S / ⌘S 保存（v4.0.6，issue #191）：本页被 keep-alive 缓存，监听只在激活期间挂着，
+  // 失活 / 卸载时摘掉，否则切到别的页面按 Ctrl+S 也会保存配置文件。
+  // 首次进入同样会触发 onActivated；同一个函数重复 addEventListener 是空操作，不会挂两份。
+  window.addEventListener('keydown', handleSaveShortcut)
   prefs.value = readEditorPreferences()
   // 引擎偏好没有走服务端同步，全靠这一行两页共享。漏掉它的表现是
   // 「在脚本页切了引擎、切回本页菜单里还是旧的」——编辑器实例其实已经被
@@ -193,7 +197,12 @@ onMounted(() => {
   void ensureEditorPreferencesLoaded()
 })
 
+onDeactivated(() => {
+  window.removeEventListener('keydown', handleSaveShortcut)
+})
+
 onBeforeUnmount(() => {
+  window.removeEventListener('keydown', handleSaveShortcut)
   window.removeEventListener(EDITOR_PREFERENCES_CHANGE_EVENT, syncPreferences)
   window.removeEventListener(EDITOR_ENGINE_CHANGE_EVENT, syncEditorEngine)
   setUnsavedWork(UNSAVED_WORK_KEY, false)
@@ -229,6 +238,15 @@ async function saveConfigScript() {
   } finally {
     saving.value = false
   }
+}
+
+// Ctrl+S / ⌘S：一律拦下浏览器的「网页另存为」；只有有改动、且不在加载 / 保存中时才真的保存，
+// 与「保存」按钮的可点条件一致（按钮还多一个 loading 禁用，这里一并判）。
+function handleSaveShortcut(e: KeyboardEvent) {
+  if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 's') return
+  e.preventDefault()
+  if (!hasChanged.value || loading.value || saving.value) return
+  void saveConfigScript()
 }
 
 async function copyConfigScript() {

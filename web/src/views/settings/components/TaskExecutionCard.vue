@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { Clock, Document } from '@element-plus/icons-vue'
 import type { SecuritySwitchUpdate } from '@/api/system'
@@ -17,6 +18,8 @@ const props = defineProps<{
   /** useSettingsConfig 的 saveSecuritySwitches：「启用系统命令行」是安全开关，单独经它保存，失败时抛异常 */
   onSaveSecuritySwitches: (payload: SecuritySwitchUpdate) => Promise<unknown>
 }>()
+
+const router = useRouter()
 
 // v4.0.4「启用系统命令行」：拨动即保存，不随卡片右上角的「保存配置」写回。
 // 开关只按 form 显示（不用 v-model），打开时先过验证框，取消验证时开关自己就还是关的；关闭直接保存
@@ -56,6 +59,14 @@ const silentExitItem = computed(() => props.configSchema.detect_silent_exit)
 // v3.3.6（#159）新增的「任务结束后清理残留进程」直接放进本卡，写法同 detect_silent_exit：
 // 标题、说明取服务端 schema（APP 设置页按同一份 schema 渲染这个开关），schema 还没加载到时整项不渲染
 const leftoverCleanupItem = computed(() => props.configSchema.cleanup_leftover_processes)
+// v4.0.6（#191）「跳过休眠期间错过的定时」：写法同上，排在「任务结束后清理残留进程」之后
+const skipMissedSchedulesItem = computed(() => props.configSchema.skip_missed_schedules)
+
+// v4.0.6（#191）：用户找不到系统命令行入口，开关开着时给一个直达按钮。
+// 依赖管理页认 ?console=1，管理员进来会自动打开命令行弹窗并把参数去掉
+function openSystemConsole() {
+  void router.push({ path: '/deps', query: { console: '1' } })
+}
 </script>
 
 <template>
@@ -110,9 +121,11 @@ const leftoverCleanupItem = computed(() => props.configSchema.cleanup_leftover_p
           @update:model-value="handleConsoleSwitch"
         />
       </div>
+      <!-- v4.0.6（#191）：说明里写清入口位置（原来只说「依赖管理页」，用户找不到在哪） -->
       <span class="form-hint">
-        依赖管理页的「系统命令行」能以面板进程的身份（容器里通常是 root）执行任意命令，默认关闭。
+        入口在依赖管理页「新增依赖」右侧的下拉菜单 →「系统命令行」，能以面板进程的身份（容器里通常是 root）执行任意命令，默认关闭。
         拨动即保存、不用点「保存配置」；开启时需要验证当前密码，并会向默认通知渠道推送安全提醒；关闭时正在运行的命令会被立即终止。
+        <el-button v-if="form.console_enabled" link type="primary" class="console-open-link" @click="openSystemConsole">打开系统命令行</el-button>
       </span>
     </div>
     <div class="form-field">
@@ -152,6 +165,13 @@ const leftoverCleanupItem = computed(() => props.configSchema.cleanup_leftover_p
       </div>
       <span v-if="leftoverCleanupItem.description" class="form-hint">{{ leftoverCleanupItem.description }}</span>
     </div>
+    <div v-if="skipMissedSchedulesItem" class="form-field">
+      <div class="switch-item">
+        <span class="switch-label">{{ skipMissedSchedulesItem.label }}</span>
+        <el-switch v-model="form.skip_missed_schedules" inline-prompt active-text="开" inactive-text="关" />
+      </div>
+      <span v-if="skipMissedSchedulesItem.description" class="form-hint">{{ skipMissedSchedulesItem.description }}</span>
+    </div>
 
     <SecuritySwitchVerifyDialog
       v-model:visible="consoleVerifyVisible"
@@ -167,6 +187,15 @@ const leftoverCleanupItem = computed(() => props.configSchema.cleanup_leftover_p
 
 .retention-input {
   width: 120px;
+}
+
+// 「打开系统命令行」跟在说明文字末尾：EP link 按钮自带的高度与字号会把这一行撑高，压回说明文字的行内尺寸
+.console-open-link {
+  height: auto;
+  padding: 0;
+  margin-left: 4px;
+  font-size: inherit;
+  vertical-align: baseline;
 }
 
 @media (max-width: 768px) {

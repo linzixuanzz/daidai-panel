@@ -19,7 +19,7 @@ func (t *toolset) registerWriteTools(s *mcp.Server) {
 		"立即运行一个定时任务（与面板上点「运行」相同，禁用的任务也可以手动运行）。任务在后台执行，结果用 get_task_log 查看。",
 		writeHints{}, t.runTask)
 	addWriteTool(s, "stop_task", "停止任务",
-		"停止一个正在运行或排队中的任务，本次执行记为「已终止」。",
+		"停止一个任务：运行中的结束执行，本次记为「已终止」；排队中的取消排队，这次不执行。",
 		writeHints{idempotent: true}, t.stopTask)
 	addWriteTool(s, "set_task_enabled", "启用或禁用任务",
 		"打开或关闭任务的启用开关（禁用后不再按定时规则自动运行；正在运行的任务会在本次结束后生效）。",

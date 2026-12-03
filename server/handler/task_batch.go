@@ -2,7 +2,6 @@ package handler
 
 import (
 	"fmt"
-	"time"
 
 	"daidai-panel/config"
 	"daidai-panel/database"
@@ -75,46 +74,13 @@ func (h *TaskHandler) Batch(c *gin.Context) {
 				continue
 			}
 		case "stop":
-			if task.Status == model.TaskStatusRunning {
-				stopped := false
-				if executor := service.GetTaskExecutor(); executor != nil {
-					stopped = executor.StopTask(id)
-				}
-				// #159 修复 B：执行器认领了停止（已对整组发过 TERM、安排了 KILL）就不再按 PID 补刀，
-				// 理由同单个停止（task_control.go 的 Stop）；只有执行器不认识这次执行时才按 PID 兜底，同样先 TERM。
-				if !stopped && task.PID != nil && *task.PID > 0 {
-					// 按 PID 兜底时显式打一次停止标记（幂等）。
-					service.MarkManualStop(id)
-					service.TerminateProcessByPid(*task.PID)
-				}
-				stopLogStatus := model.LogStatusAborted
-				var runningLog model.TaskLog
-				if err := database.DB.Where("task_id = ? AND status = ?", id, model.LogStatusRunning).
-					Order("started_at DESC").First(&runningLog).Error; err == nil {
-					now := time.Now()
-					duration := now.Sub(runningLog.StartedAt).Seconds()
-					if duration < 0 {
-						duration = 0
-					}
-					// 批量停止也统一标记为 Aborted，避免进入成功/失败统计。
-					database.DB.Model(&runningLog).Updates(map[string]interface{}{
-						"status":   stopLogStatus,
-						"ended_at": now,
-						"duration": duration,
-					})
-					database.DB.Model(&task).Updates(map[string]interface{}{
-						"last_run_status":   model.RunAborted,
-						"last_running_time": duration,
-					})
-				}
-				inactiveStatus := service.ResolveTaskInactiveStatus(&task)
-				database.DB.Model(&task).Updates(map[string]interface{}{
-					"status":          inactiveStatus,
-					"last_run_status": model.RunAborted,
-					"pid":             gorm.Expr("NULL"),
-					"log_path":        gorm.Expr("NULL"),
-				})
-			} else {
+			// 批量停止只处理排队中 / 运行中的任务，其余（空闲、禁用）照旧跳过、不计数。
+			// 停止流程与单个停止共用 stopTaskNow（task_control.go）：排队中的任务按「取消排队」结算，
+			// 运行中的任务结束执行并记为已终止（issue #191：原来这里漏了排队中的任务）。
+			if task.Status != model.TaskStatusRunning && task.Status != model.TaskStatusQueued {
+				continue
+			}
+			if _, acted := stopTaskNow(&task); !acted {
 				continue
 			}
 		case "pin":

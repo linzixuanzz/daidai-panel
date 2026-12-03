@@ -1279,9 +1279,16 @@ async function handleRun(task: any) {
 async function handleStop(task: any) {
   if (!ensureCanOperate('当前账号没有停止任务权限')) return
   try {
-    await ElMessageBox.confirm(`确认停止定时任务「${task.name}」吗？`, '停止确认', { type: 'warning' })
-    await taskApi.stop(task.id)
-    ElMessage.success('任务已停止')
+    // 排队中（0.5）停止 = 取消排队（v4.0.6，issue #191）：服务端会作废队列里的请求，这次不会执行，
+    // 所以确认框换成「取消排队」的说法，免得用户以为要中断一个正在跑的进程。
+    if (task.status === 0.5) {
+      await ElMessageBox.confirm(`确认取消定时任务「${task.name}」的排队吗？任务会回到空闲，这次不会执行。`, '取消排队', { type: 'warning' })
+    } else {
+      await ElMessageBox.confirm(`确认停止定时任务「${task.name}」吗？`, '停止确认', { type: 'warning' })
+    }
+    const res = await taskApi.stop(task.id)
+    // 服务端按实际结算回不同文案（「已取消排队」/ 停止成功），优先用它；没有才回落到旧提示
+    ElMessage.success(res?.message || '任务已停止')
     // 乐观赋值按开关位还原（issue #133）：原来无条件写 1，被手动运行的禁用任务停下后会闪一下「空闲中」，
     // 等 loadTasks 回来才变回「禁用中」。服务端停止后同样按开关位结算，这里与它一致。
     task.status = isTaskSwitchOn(task) ? 1 : 0
@@ -2108,7 +2115,8 @@ async function handleImport(event: Event) {
           </div>
           <div class="dd-mobile-card__footer-actions">
             <!-- 「停止」与桌面 Split Button 的主体同色：issue #133 起从 warning 改成 danger（与「批量删除」一致） -->
-            <el-button v-if="canOperateTasks && row.status !== 2" type="primary" @click="handleRun(row)">运行</el-button>
+            <!-- 排队中（0.5）与运行中一样给「停止」（v4.0.6，issue #191）：排队中停止 = 取消排队 -->
+            <el-button v-if="canOperateTasks && row.status !== 2 && row.status !== 0.5" type="primary" @click="handleRun(row)">运行</el-button>
             <el-button v-else-if="canOperateTasks" type="danger" @click="handleStop(row)">停止</el-button>
             <el-button @click="openLogViewer(row)">日志</el-button>
           </div>
@@ -2358,13 +2366,15 @@ async function handleImport(event: Event) {
                    「停止」主体从 warning 改成 danger（issue #133，与「批量删除」同色）。改的只是颜色：
                    主体仍是「点错代价最小」的那个操作（停止有二次确认、可以再点运行），DdSplitButton 的约定不受影响；
                    实心 danger 的 caret 中缝白线 global.scss 早已覆盖。 -->
+              <!-- 排队中（0.5）也换成「停止」（v4.0.6，issue #191）：排队中停止 = 取消排队，
+                   handleStop 里按 0.5 换成「取消排队」的确认文案。菜单本来就没有「运行」项，不会与主体重复。 -->
               <DdSplitButton
                 v-if="canOperateTasks"
-                :label="row.status === 2 ? '停止' : '运行'"
-                :type="row.status === 2 ? 'danger' : 'primary'"
+                :label="row.status === 2 || row.status === 0.5 ? '停止' : '运行'"
+                :type="row.status === 2 || row.status === 0.5 ? 'danger' : 'primary'"
                 size="small"
                 :items="taskActionItems(row)"
-                @click="row.status === 2 ? handleStop(row) : handleRun(row)"
+                @click="row.status === 2 || row.status === 0.5 ? handleStop(row) : handleRun(row)"
                 @command="(key: string) => onTaskAction(key, row)"
               />
               <!-- 观察者：运行/停止/启用/编辑/复制/置顶/删除全部无权（handler 里 ensureCanOperate 会直接拦下），

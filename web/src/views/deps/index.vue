@@ -2735,13 +2735,27 @@ watch(
   () => route.query,
   () => {
     if (!isViewActive.value || route.path !== "/deps") return;
+    applyConsoleQuery();
     void handleLocateQuery();
   },
 );
+
+// v4.0.6（#191）：设置页「打开系统命令行」跳 /deps?console=1，进来直接打开命令行弹窗。
+// 首次进页（onMounted）、keep-alive 再次进入（onActivated）、已停在本页时 query 变了（上面的 watch）三处都调它。
+// 只有管理员才打开（弹窗本身按 isAdmin gate）；不管打没打开都把 console 参数去掉，刷新页面不会再弹一次。
+// 不需要像定位 query 那样防重入：onMounted 之后紧跟着的 onActivated 可能读到同一份 query，重复置 true 无副作用。
+function applyConsoleQuery() {
+  if (route.query.console !== "1") return;
+  const rest = { ...route.query };
+  delete rest.console;
+  void router.replace({ path: route.path, query: rest });
+  if (isAdmin.value) showConsoleDialog.value = true;
+}
 // ---------- /按 query 定位 ----------
 
 onMounted(async () => {
   mounted = true;
+  applyConsoleQuery();
   // 首次进页：先把 query 里的页签 / 搜索词应用上，下面的首拉直接拉对的页签，不会先拉一遍默认页签
   const locateDepId = applyLocateQuery();
   createType.value = activeTab.value;
@@ -2765,6 +2779,8 @@ onActivated(() => {
   // 而 MainLayout 的 keep-alive 是 :max="14"，第二次以后进本页只触发 onActivated、
   // 不再触发 onMounted，写进 if 里就只有首次访问才会清零。
   badgesStore.ackDepsFailed();
+  // 带 ?console=1 再次进入（页面已被缓存）时打开系统命令行；首次进入时 onMounted 已处理过、参数已在清除中
+  applyConsoleQuery();
   if (!mounted) {
     // 带定位 query 进来时由 handleLocateQuery 自己拉数据，这里不再重复拉
     void handleLocateQuery().then((handled) => {
