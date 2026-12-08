@@ -146,6 +146,15 @@ func (e *TaskExecutor) ResolveExecutionDelay(req *ExecutionRequest) time.Duratio
 
 	randomDelay := resolveTaskRandomDelaySeconds(req.Task, plan)
 	if randomDelay <= 0 {
+		// #193：now / conc / desi 会跳过延迟。本来配置了延迟却被跳过时记一行面板日志，
+		// 方便用户对照「为什么没错峰」；本来就没有延迟的不记。
+		if plan.SkipRandomDelay {
+			probe := *plan
+			probe.SkipRandomDelay = false
+			if resolveTaskRandomDelaySeconds(req.Task, &probe) > 0 {
+				log.Printf("task %d: random delay skipped (mode=%s)", req.TaskID, plan.Mode)
+			}
+		}
 		return 0
 	}
 	return time.Duration(rand.Intn(randomDelay)+1) * time.Second

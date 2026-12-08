@@ -157,6 +157,52 @@ func TestParseCommandExecutionPlanSupportsTaskModesAndArgs(t *testing.T) {
 
 }
 
+// #193：普通脚本参数不再把随机延迟清零；只有 now / conc / desi 才立即执行。
+func TestParseTaskCommandPlainArgsKeepRandomDelay(t *testing.T) {
+	testutil.SetupTestEnv(t)
+
+	for _, name := range []string{"x.py", "x.js"} {
+		if err := os.WriteFile(filepath.Join(config.C.Data.ScriptsDir, name), []byte("\n"), 0644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+
+	tests := []struct {
+		name        string
+		command     string
+		wantArgs    []string
+		wantMode    commandExecutionMode
+		wantNoDelay bool
+	}{
+		{name: "flag arg", command: `task x.py --use-domain-from-auth`, wantArgs: []string{"--use-domain-from-auth"}, wantMode: commandModeNormal},
+		{name: "plain args", command: `task x.py foo bar`, wantArgs: []string{"foo", "bar"}, wantMode: commandModeNormal},
+		{name: "plain args with timeout", command: `task -m 5m x.js foo -- bar`, wantArgs: []string{"foo", "bar"}, wantMode: commandModeNormal},
+		{name: "literal now after separator", command: `task x.py -- now`, wantArgs: []string{"now"}, wantMode: commandModeNormal},
+		{name: "now mode still skips", command: `task x.py now`, wantMode: commandModeNow, wantNoDelay: true},
+		{name: "conc mode still skips", command: `task x.py conc JD_COOKIE 1`, wantMode: commandModeConc, wantNoDelay: true},
+		{name: "desi mode still skips", command: `task x.py desi JD_COOKIE 1`, wantMode: commandModeDesi, wantNoDelay: true},
+		{name: "desi prefix still skips", command: `desi x.js JD_COOKIE 1`, wantMode: commandModeDesi, wantNoDelay: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			plan, err := ParseCommandExecutionPlan(tt.command, config.C.Data.ScriptsDir)
+			if err != nil {
+				t.Fatalf("parse command plan: %v", err)
+			}
+			if plan.Mode != tt.wantMode {
+				t.Fatalf("expected mode %q, got %q", tt.wantMode, plan.Mode)
+			}
+			if plan.SkipRandomDelay != tt.wantNoDelay {
+				t.Fatalf("expected skip random delay %v, got %v", tt.wantNoDelay, plan.SkipRandomDelay)
+			}
+			if !reflect.DeepEqual(plan.ScriptArgs, tt.wantArgs) {
+				t.Fatalf("unexpected script args: got=%#v want=%#v", plan.ScriptArgs, tt.wantArgs)
+			}
+		})
+	}
+}
+
 func TestParseCommandExecutionPlanSupportsManagedDependencyCommands(t *testing.T) {
 	testutil.SetupTestEnv(t)
 
@@ -188,6 +234,14 @@ func TestParseCommandExecutionPlanSupportsManagedDependencyCommands(t *testing.T
 			command:     `task dailycheckin -- --config config.json`,
 			wantCommand: "dailycheckin",
 			wantArgs:    []string{"--config", "config.json"},
+			wantMode:    commandModeNormal,
+		},
+		{
+			// #193：未用 -- 分隔的普通参数只转交给命令，不跳过随机延迟
+			name:        "task dependency command plain args keep random delay",
+			command:     `task dailycheckin --flag foo`,
+			wantCommand: "dailycheckin",
+			wantArgs:    []string{"--flag", "foo"},
 			wantMode:    commandModeNormal,
 		},
 		{

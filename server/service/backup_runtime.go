@@ -13,9 +13,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"daidai-panel/config"
 	"daidai-panel/database"
@@ -1365,9 +1367,24 @@ func modelSubscriptionFromBackup(item BackupSubscription) model.Subscription {
 func restoreTasks(tx *gorm.DB, tasks []BackupTask, notifyChannelIDMap map[uint]uint) (map[uint]uint, error) {
 	idMap := make(map[uint]uint, len(tasks))
 	pendingDepends := make(map[uint]uint)
+	convertedCommands := 0
+	convertedLogPaths := 0
 
 	for _, backupTask := range tasks {
 		item := modelTaskFromBackup(backupTask)
+		// Windows 上导出的备份恢复到 Linux / macOS：命令里的脚本路径、日志相对路径可能是 `\` 分隔，
+		// 这里统一成 `/`，否则任务找不到脚本。Windows 主机上两种分隔符都能用，不改。
+		if !restoreHostIsWindows {
+			if converted := convertWindowsTaskCommandPath(item.Command); converted != item.Command {
+				item.Command = converted
+				convertedCommands++
+			}
+			if item.LogPath != nil && strings.Contains(*item.LogPath, "\\") {
+				converted := strings.ReplaceAll(*item.LogPath, "\\", "/")
+				item.LogPath = &converted
+				convertedLogPaths++
+			}
+		}
 		oldID := item.ID
 		oldDepends := item.DependsOn
 		oldNotificationChannelID := item.NotificationChannelID
@@ -1402,7 +1419,155 @@ func restoreTasks(tx *gorm.DB, tasks []BackupTask, notifyChannelIDMap map[uint]u
 		}
 	}
 
+	if convertedCommands > 0 || convertedLogPaths > 0 {
+		log.Printf("restore: converted Windows path separators in %d task commands, %d task log paths", convertedCommands, convertedLogPaths)
+	}
 	return idMap, nil
+}
+
+// restoreHostIsWindows 表示当前主机是不是 Windows；单独做成包级变量是为了测试里能覆盖，
+// 让 Windows 本机和 Linux CI 跑同一组断言。
+var restoreHostIsWindows = runtime.GOOS == "windows"
+
+// convertWindowsTaskCommandPath 把 Windows 上生成的任务命令（如 `task repo\a.py`）里脚本路径那一段的 `\` 换成 `/`。
+//
+// 口径与 splitCommandTokens / ParseCommandExecutionPlan 一致：
+//   - 只处理 task / desi 开头（跳过 -m <超时>、-l）与解释器直连（python3 x.py、node x.js 等）的命令，其余原样返回；
+//   - 路径段 = 路径起始词到第一个以受支持脚本扩展名结尾的词，独立的 `--` 及之后全是参数；脚本参数一律不动；
+//   - 只换 tokenizer 会原样保留的反斜杠（后面不是空格、'、"、\），`\ `、`\"` 这类转义保持原样；单引号内的反斜杠是字面量，也换；
+//   - 在原始字符串上按字节位置就地替换，引号和空白原样保留。
+func convertWindowsTaskCommandPath(command string) string {
+	if restoreHostIsWindows || !strings.Contains(command, "\\") {
+		return command
+	}
+
+	// 按 splitCommandTokens 同样的状态机走一遍，额外记下每个词里「原样保留的反斜杠」在原串中的字节位置。
+	var tokens []string
+	var tokenSlashes [][]int
+	var current strings.Builder
+	var currentSlashes []int
+	var quote rune
+	escaped := false
+	escapePos := 0
+	flush := func() {
+		if current.Len() == 0 {
+			return
+		}
+		tokens = append(tokens, current.String())
+		tokenSlashes = append(tokenSlashes, currentSlashes)
+		current.Reset()
+		currentSlashes = nil
+	}
+	for i, r := range command {
+		if escaped {
+			if r == '\'' || r == '"' || r == '\\' || unicode.IsSpace(r) {
+				current.WriteRune(r)
+			} else {
+				// 反斜杠被原样保留：这是 Windows 路径分隔符的候选位置
+				current.WriteRune('\\')
+				current.WriteRune(r)
+				currentSlashes = append(currentSlashes, escapePos)
+			}
+			escaped = false
+			continue
+		}
+		if r == '\\' && quote != '\'' {
+			escaped = true
+			escapePos = i
+			continue
+		}
+		if quote != 0 {
+			if r == quote {
+				quote = 0
+				continue
+			}
+			// 单引号内的反斜杠在 tokenizer 里是字面量
+			if r == '\\' {
+				currentSlashes = append(currentSlashes, i)
+			}
+			current.WriteRune(r)
+			continue
+		}
+		if r == '\'' || r == '"' {
+			quote = r
+			continue
+		}
+		if unicode.IsSpace(r) {
+			flush()
+			continue
+		}
+		current.WriteRune(r)
+	}
+	if escaped {
+		// 末尾孤立的反斜杠同样原样保留
+		current.WriteRune('\\')
+		currentSlashes = append(currentSlashes, escapePos)
+	}
+	if quote != 0 {
+		// 引号未闭合的命令本来就跑不起来，不动
+		return command
+	}
+	flush()
+	if len(tokens) < 2 {
+		return command
+	}
+
+	// 找脚本路径的起始词
+	start := 0
+	switch classifyCommandRunner(tokens[0]) {
+	case commandRunnerTask, commandRunnerDesi:
+		start = 1
+		for start < len(tokens) {
+			if tokens[start] == "-m" {
+				start += 2
+			} else if tokens[start] == "-l" {
+				start++
+			} else {
+				break
+			}
+		}
+	case commandRunnerInterpreter:
+		// 解释器后面紧跟选项（python -m <模块>、bash -c "..." 等）时没有脚本路径，原样不动
+		if strings.HasPrefix(tokens[1], "-") {
+			return command
+		}
+		start = 1
+	default:
+		return command
+	}
+
+	// 从起始词往后找第一个以受支持扩展名结尾的词，遇到独立的 `--` 就停
+	end := -1
+	for idx := start; idx < len(tokens); idx++ {
+		if tokens[idx] == "--" {
+			break
+		}
+		// 路径起始词之后出现以 - 开头的词，说明前面是依赖命令或解释器、这里是它的参数（如 task dailycheckin --script x.py），
+		// 不是脚本路径；真实路径里几乎不会出现「空格后紧跟 -」的词，整条原样返回，免得把参数（甚至正则）误转
+		if idx > start && strings.HasPrefix(tokens[idx], "-") {
+			return command
+		}
+		if isSupportedScriptExtension(tokens[idx]) {
+			end = idx
+			break
+		}
+	}
+	if end < 0 {
+		return command
+	}
+
+	converted := []byte(command)
+	changed := false
+	for idx := start; idx <= end; idx++ {
+		for _, pos := range tokenSlashes[idx] {
+			converted[pos] = '/'
+			changed = true
+		}
+	}
+	if !changed {
+		return command
+	}
+	return string(converted)
 }
 
 func normalizeRestoredTaskStatus(status float64) float64 {
@@ -1438,8 +1603,23 @@ func restoreSSHKeys(tx *gorm.DB, keys []BackupSSHKey) (map[uint]uint, error) {
 // 于是任务上的 subscription:<旧ID> 标签没法跟着改（见 remapSubscriptionLabels）。
 func restoreSubscriptions(tx *gorm.DB, subscriptions []BackupSubscription, sshKeyIDMap map[uint]uint) (map[uint]uint, error) {
 	idMap := make(map[uint]uint, len(subscriptions))
+	convertedSubscriptions := 0
 	for _, backupSubscription := range subscriptions {
 		item := modelSubscriptionFromBackup(backupSubscription)
+		// Windows 上导出的备份恢复到非 Windows 主机：保存目录、子路径，以及非单文件订阅的别名（当目录用）
+		// 把 `\` 换成 `/`。单文件订阅的别名是文件名，whitelist / blacklist / depend_on 是正则或模式（`\` 有含义），不动。
+		if !restoreHostIsWindows {
+			saveDir := strings.ReplaceAll(item.SaveDir, "\\", "/")
+			subPath := strings.ReplaceAll(item.SubPath, "\\", "/")
+			alias := item.Alias
+			if item.Type != model.SubTypeSingleFile {
+				alias = strings.ReplaceAll(alias, "\\", "/")
+			}
+			if saveDir != item.SaveDir || subPath != item.SubPath || alias != item.Alias {
+				convertedSubscriptions++
+			}
+			item.SaveDir, item.SubPath, item.Alias = saveDir, subPath, alias
+		}
 		oldID := item.ID
 		item.ID = 0
 		item.Status = 0
@@ -1470,6 +1650,9 @@ func restoreSubscriptions(tx *gorm.DB, subscriptions []BackupSubscription, sshKe
 		if oldID != 0 {
 			idMap[oldID] = item.ID
 		}
+	}
+	if convertedSubscriptions > 0 {
+		log.Printf("restore: converted Windows path separators in %d subscriptions", convertedSubscriptions)
 	}
 	return idMap, nil
 }
@@ -1546,12 +1729,18 @@ func restoreTaskLogs(tx *gorm.DB, logs []BackupTaskLog, taskIDMap map[uint]uint)
 			continue
 		}
 
+		logPath := item.LogPath
+		// 日志相对路径是面板自己生成的，Windows 上是 `\` 分隔；恢复到非 Windows 主机统一成 `/`
+		if !restoreHostIsWindows && logPath != nil && strings.Contains(*logPath, "\\") {
+			converted := strings.ReplaceAll(*logPath, "\\", "/")
+			logPath = &converted
+		}
 		logRecord := model.TaskLog{
 			TaskID:    taskID,
 			Content:   item.Content,
 			Status:    item.Status,
 			Duration:  item.Duration,
-			LogPath:   item.LogPath,
+			LogPath:   logPath,
 			StartedAt: item.StartedAt,
 			EndedAt:   item.EndedAt,
 			CreatedAt: item.CreatedAt,

@@ -307,8 +307,10 @@ func applyTaskCommandRemainder(plan *CommandExecutionPlan, remainder []string, f
 		plan.EnvName = remainder[1]
 		plan.AccountSpec = strings.Join(remainder[2:], " ")
 	default:
+		// #193：普通脚本参数（如 task x.py --flag、task x.py foo）只原样转交给脚本，
+		// 不再跳过随机延迟；只有 now / conc / desi 才是「立即执行」。
 		plan.ScriptArgs = append(remainder, plan.ScriptArgs...)
-		plan.SkipRandomDelay = true
+		plan.Mode = commandModeNormal
 	}
 
 	return plan, nil
