@@ -5,7 +5,7 @@ import (
 	"strings"
 )
 
-var Version = "4.0.6"
+var Version = "4.0.7"
 
 func compareVersions(current, latest string) bool {
 	cur := parseVersion(current)
