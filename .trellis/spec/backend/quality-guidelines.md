@@ -6715,3 +6715,70 @@ if inFlight || hasRecordedPID {
 database.DB.Model(&model.Task{}).Where("id = ? AND status = ?", taskID, model.TaskStatusQueued).
 	Update("status", service.ResolveTaskInactiveStatus(task))
 ```
+
+## 场景：普通脚本参数不跳过随机延迟、Windows 备份恢复到非 Windows 主机的路径分隔符（v4.0.7，#193）
+
+### 1. Scope / Trigger
+- `task x.py --flag` / `task x.py foo` 这类未用 `--` 分隔的普通参数，曾在 `applyTaskCommandRemainder` 的 `default` 分支被标成 `SkipRandomDelay`，任务级与全局随机延迟都被静默清零（照搬自青龙 `run_else`，但与文档「参数原样传给钩子」冲突，也压过了面板独有的任务级 `random_delay_seconds`）。
+- Windows 上订阅建任务用 `"task " + filepath.Rel(...)`，命令是 `task repo\a.py`，`log_path` 也是 `\`；备份包里的文件条目早已 `ToSlash`，但**数据库字段没转**，恢复到 Linux 后 `splitCommandTokens` 把 `\a` 原样保留，所有任务找不到脚本，订阅 `save_dir` 变成名字里带 `\` 的目录。
+
+### 2. Signatures
+- `applyTaskCommandRemainder` 的 `default` 分支：只 `plan.ScriptArgs = append(remainder, ...)`、`plan.Mode = commandModeNormal`，**不设** `SkipRandomDelay`。
+- `(*TaskExecutor).ResolveExecutionDelay`：自动触发且被 now / conc / desi 跳过、而本来会有延迟时，记 `task %d: random delay skipped (mode=%s)`。
+- `var restoreHostIsWindows = runtime.GOOS == "windows"`（包级变量，测试可覆盖）。
+- `convertWindowsTaskCommandPath(command string) string`（`backup_runtime.go`）。
+
+### 3. Contracts
+- 立即执行（跳过随机延迟）只有三种执行模式：`now`、`conc`、`desi`（含 `desi` 前缀命令）。`task x.py -- now` 把字面量 `now` 交给脚本，延迟照常。
+- 「跳过延迟」日志只在 `task_executor.go` 的 `ResolveExecutionDelay` 记：手动执行在前面已返回；`scheduler.go:258` 属于 v1 调度器，`InitScheduler` 无调用方，是死代码，不要在那里再加。判断「本来会有延迟」= 复制一份 plan、把 `SkipRandomDelay` 置 false 再算一次 `resolveTaskRandomDelaySeconds`。
+- 路径转换只在**非 Windows 主机**恢复时做（Windows 上 `\` 与 `/` 都能用，原样保留）；三种恢复入口（tar 包、青龙、老 JSON）都经 `restoreBackupManifest`，转换放在 `restoreTasks` / `restoreSubscriptions` / `restoreTaskLogs` 落库前。
+- 任务命令只转「脚本路径」那一段：
+  - 只处理 `task` / `desi` 开头（跳过 `-m <超时>`、`-l`）与解释器直连命令；解释器后紧跟 `-` 选项（`python3 -m`、`bash -c`）、`ql`、依赖命令等原样不动。
+  - 路径段 = 起始词到第一个以受支持扩展名结尾的词；独立的 `--` 之后全是参数；起始词之后出现以 `-` 开头的词 = 这是依赖命令 / 解释器的参数而非路径，整条原样返回。
+  - 词法状态机与 `splitCommandTokens` 逐分支一致：只转 tokenizer 原样保留的反斜杠（后面不是空格、`'`、`"`、`\`）；单引号内的反斜杠是字面量，也转；引号未闭合原样返回；按字节位置在原串上就地替换，引号与空白不变。
+- `tasks.log_path`、`task_logs.log_path` 是面板生成的相对路径，`\` 全换成 `/`。
+- 订阅：`save_dir`、`sub_path`、非单文件订阅的 `alias` 换成 `/`（`validateSubscriptionRelativeDir` 本来就视二者等价）；单文件订阅的 `alias`（文件名）、`whitelist` / `blacklist` / `depend_on`（正则 / 模式，`\` 有含义）**不动**。
+- 有转换才 `log.Printf`：任务一行（命令条数 + 日志路径条数）、订阅一行。
+
+### 4. Validation & Error Matrix
+| 输入（非 Windows 主机恢复） | 结果 |
+|---|---|
+| `task aaa\aaa_checkin.py` | `task aaa/aaa_checkin.py` |
+| `task -m 5m repo\sub\x.js now` | `task -m 5m repo/sub/x.js now` |
+| `task repo\my\ script.py` | `task repo/my\ script.py`（转义空格不动） |
+| `task "repo\my script.py" foo` | `task "repo/my script.py" foo` |
+| `task repo\a.py --pattern \d+` / `task repo\a.py -- --dir a\b` | 只转路径，参数不动 |
+| `task dailycheckin --match foo\.py` | 原样（依赖命令参数） |
+| `python3 -m mod`、`bash -c "..."`、`ql repo ...`、无反斜杠 | 原样 |
+| 同上全部，Windows 主机 | 一律原样 |
+
+| 命令（cron / startup 触发，任务级延迟 600） | 延迟 |
+|---|---|
+| `task x.py`、`task x.py --flag`、`task x.py foo bar`、`task x.py -- now` | 生效（0~600 秒） |
+| `task x.py now`、`conc ENV`、`desi ENV`、`desi x.py ENV` | 跳过，面板日志记一行 |
+| 手动执行任意命令 | 跳过，不记 |
+
+### 5. Good / Base / Bad Cases
+- Good：Windows 导出的完整备份恢复到 Docker，订阅任务命令全部变成 `/`，下一次订阅同步按命令精确匹配到这些任务，不重复建、不误删。
+- Base：Linux → Linux 恢复，命令里没有反斜杠，零改动、零日志。
+- Bad：在运行时（`findTaskScriptTarget`）兜底把 `\` 换 `/`——命令能跑了，但订阅同步按命令匹配仍对不上，会重复建任务，开了自动删除还会删掉恢复出来的那批。
+
+### 6. Tests Required
+- `service/script_runner_task_command_test.go`：`TestParseTaskCommandPlainArgsKeepRandomDelay`（普通参数 / `--` 不跳过；now/conc/desi 跳过）；依赖命令表 `task dailycheckin --flag foo` 不跳过。
+- `service/task_random_delay_test.go`：任务级 600 + 普通参数仍返回 600；`TestTaskExecutorLogsSkippedRandomDelay` 自动触发跳过记且只记一行，手动执行与显式 0 不记。
+- `service/backup_restore_windows_paths_test.go`：`TestConvertWindowsTaskCommandPath` 表驱动（上表全部例子，主机变量两种取值）；`TestRestoreBackupManifestConvertsWindowsPaths` 真实走恢复流程逐字段断言。
+
+### 7. Wrong vs Correct
+#### Wrong
+```go
+default:
+	plan.ScriptArgs = append(remainder, plan.ScriptArgs...)
+	plan.SkipRandomDelay = true // 任意普通参数都变成「立即执行」，任务级延迟也压不过
+```
+#### Correct
+```go
+default:
+	// 普通参数只转交给脚本；立即执行只认 now / conc / desi
+	plan.ScriptArgs = append(remainder, plan.ScriptArgs...)
+	plan.Mode = commandModeNormal
+```
