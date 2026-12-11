@@ -1380,6 +1380,59 @@ X-Content-Type-Options: nosniff
 <磁盘日志文件的原始字节，保留裸 \\r 等终端控制序列，未做任何折叠处理>`,
       },
       {
+        id: 'logs-archive-ticket',
+        method: 'GET',
+        path: '/api/logs/archive-ticket',
+        title: '签发执行日志批量下载票据',
+        description: '自 v4.0.8 起提供。把多条执行日志一次下载下来分两步，这是第一步「换票」，不能跳过它直接调 /archive。鉴权与 GET /api/logs/:id 完全一致（Authorization: Bearer，用户 JWT 或带 logs 权限的 Open API Token，viewer 及以上角色）。format=zip（默认）时每条日志一个 .log 文件，平铺打包，文件名为 <开始时间 YYYYMMDD-HHMMSS>_<任务名>_#<日志ID>.log；format=text 时按开始时间升序合并成一个 .txt，每条前面一行标题「===== <任务名>（任务 #<任务ID>）· 日志 #<ID> · 开始 <时间> · <状态> · 耗时 <秒> 秒 =====」，条目之间空一行，便于整份交给 AI 分析。每条日志的内容口径与日志详情一致：content 字段（数据库里的短日志）优先，否则读 log_path 指向的磁盘文件；两者都没有或文件已被清理的记录直接跳过。票据有效期 120 秒，绑定本次原样传入的 ids 与 format，返回的 url 已把它们和 ticket 一起拼好，请整段照用。失败情况：ids 为空或含非正整数返回 400「请选择要下载的日志」；去重后超过 200 个返回 400「一次最多下载 200 条日志」；format 不是 zip / text 返回 400；所选日志都没有内容返回 404「所选日志都没有可下载的内容」；未压缩总量超过 512 MB 返回 400（请少选一些分批下载）；签名失败返回 500「签发下载票据失败」。错误响应体统一为 {"error": "..."}。',
+        auth: 'jwt',
+        queryParams: [
+          { name: 'ids', type: 'string', required: true, description: '逗号分隔的日志 ID，重复的只算一次，最多 200 个', example: '12,15,18' },
+          { name: 'format', type: 'string', description: 'zip（默认，每条一个 .log）或 text（合并为一个 .txt）', example: 'zip' },
+        ],
+        responseExample: JSON.stringify({
+          url: '/api/logs/archive?format=text&ids=12%2C15%2C18&ticket=v1.YWRtaW4.1785000120.3Qk8x1r0Zq2m9v7bN4pS6cW8dY0aE2gH5jK7lM9nQ1s',
+          filename: '执行日志-20261211-031053.txt',
+          size: 61440,
+          file_count: 3,
+          expires_at: '2026-12-11T03:12:53+08:00',
+          expires_in: 120,
+        }, null, 2),
+        responseFields: [
+          { name: 'url', type: 'string', description: '已拼好 ids / format / ticket 的下载地址（相对路径），直接接在面板地址后访问即可；请整段照用，改写任何参数都会导致验签失败' },
+          { name: 'filename', type: 'string', description: '建议保存的文件名：执行日志-<YYYYMMDD-HHMMSS>.zip 或 .txt' },
+          { name: 'size', type: 'integer', description: '所选日志未压缩的总字节数（不含 text 格式里的标题行），只用于体积提示' },
+          { name: 'file_count', type: 'integer', description: '实际会下载的日志条数（没有内容的记录已被跳过）' },
+          { name: 'expires_at', type: 'string', description: '票据过期时间（RFC3339）' },
+          { name: 'expires_in', type: 'integer', description: '票据有效期（秒），当前为 120' },
+        ],
+      },
+      {
+        id: 'logs-archive',
+        method: 'GET',
+        path: '/api/logs/archive',
+        title: '批量下载执行日志',
+        description: '自 v4.0.8 起提供。批量下载的第二步：凭票据直传。与 /api/logs/:id/raw 一样刻意没有挂 JWT 中间件，只认 URL 上的 ticket（浏览器原生下载带不上 Authorization 头）。ids、format 必须与换票时原样一致，改动任何一个都会 401「下载票据无效」；超过 120 秒返回 401「下载票据已过期，请重新发起下载」。下载时会重新收集一遍：换票之后被删除或清理掉的日志直接跳过。format=zip 时响应 Content-Type 为 application/zip，边压边发、不支持 Range；如果打包中途读盘出错，服务端会中止且不写 zip 中央目录，得到的文件无法解压，请重新下载。format=text 时 Content-Type 为 text/plain; charset=utf-8。Content-Disposition 同时给出 ASCII 回退名和 RFC 5987 的 filename*=UTF-8\'\'...（中文文件名不会乱码）。',
+        auth: 'ticket',
+        queryParams: [
+          { name: 'ids', type: 'string', required: true, description: '与换票时原样一致的日志 ID 列表（已包含在返回的 url 里）', example: '12,15,18' },
+          { name: 'format', type: 'string', description: '与换票时原样一致；换票时没传就不传', example: 'text' },
+          { name: 'ticket', type: 'string', required: true, description: '上一步 archive-ticket 签发的票据（已包含在返回的 url 里，正常无需手动拼）', example: 'v1.YWRtaW4.1785000120.3Qk8...' },
+        ],
+        responseContentType: 'application/zip 或 text/plain; charset=utf-8（文件流）',
+        responseExample: `HTTP/1.1 200 OK
+Content-Type: text/plain; charset=utf-8
+Content-Disposition: attachment; filename="____-20261211-031053.txt"; filename*=UTF-8''%E6%89%A7%E8%A1%8C%E6%97%A5%E5%BF%97-20261211-031053.txt
+Cache-Control: no-store
+X-Content-Type-Options: nosniff
+
+===== 签到任务（任务 #3）· 日志 #12 · 开始 2026-12-11 03:10:53 · 成功 · 耗时 12.3 秒 =====
+<第 12 条日志的原样内容>
+
+===== 签到任务（任务 #3）· 日志 #15 · 开始 2026-12-11 03:15:53 · 失败 · 耗时 4.0 秒 =====
+<第 15 条日志的原样内容>`,
+      },
+      {
         id: 'tasks-log-file-raw-ticket',
         method: 'GET',
         path: '/api/tasks/:id/log-files/:filename/raw-ticket',

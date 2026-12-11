@@ -29,6 +29,14 @@ export const logApi = {
     return request.get(`/logs/${id}/raw-ticket`) as Promise<RawLogDownloadTicket>
   },
 
+  // 勾选批量下载（issue #196）：同样先换票据，再由浏览器原生下载。
+  // zip = 每条一个 .log；text = 按开始时间合并成一个 .txt（每条前一行标题，方便整份发给 AI）。
+  batchArchiveTicket(ids: number[], format: 'zip' | 'text' = 'zip') {
+    return request.get('/logs/archive-ticket', {
+      params: { ids: ids.join(','), format }
+    }) as Promise<RawLogDownloadTicket & { file_count: number }>
+  },
+
   delete(id: number) {
     return request.delete(`/logs/${id}`) as Promise<{ message: string }>
   },

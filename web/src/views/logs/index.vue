@@ -640,6 +640,29 @@ function handleSelectionChange(rows: any[]) {
   selectedIds.value = rows.map((r: any) => r.id)
 }
 
+// 勾选批量下载（issue #196）：主体 = zip（每条一个 .log），菜单 = 合并成一个 .txt（按开始时间排好、每条带标题，方便整份发给 AI）。
+// 下载后【不清空勾选】：用户常见的下一步是「下完顺手删掉」，清空了还得重新勾一遍。
+const batchDownloading = ref(false)
+const batchDownloadItems = computed<SplitButtonItem[]>(() => [
+  { key: 'text', label: '合并为一个文本文件', disabled: batchDownloading.value },
+])
+
+async function handleBatchDownload(format: 'zip' | 'text' = 'zip') {
+  if (selectedIds.value.length === 0 || batchDownloading.value) return
+  batchDownloading.value = true
+  try {
+    startRawLogDownload(await logApi.batchArchiveTicket(selectedIds.value, format))
+  } catch (err) {
+    ElMessage.error(extractError(err, '批量下载日志失败'))
+  } finally {
+    batchDownloading.value = false
+  }
+}
+
+function onBatchDownloadCommand(key: string) {
+  void handleBatchDownload(key === 'text' ? 'text' : 'zip')
+}
+
 async function handleBatchDelete() {
   if (!canOperateLogs.value) {
     ElMessage.warning('当前账号没有删除日志权限')
@@ -816,7 +839,7 @@ onBeforeUnmount(() => {
     <!-- ======= Toolbar（移动端） ======= -->
     <!-- 移动端单独一支（v3.3.1，issue #143 LG1）；桌面那条 .toolbar 原样挪到 v-else，DOM 与样式都没动。
          第一行：非批量态是「搜索框 + 自动刷新开关 + 清理日志」，后两颗是 32px 纯图标按钮；
-         批量态整行换成批量栏：全选/取消全选 → 删除 → 取消，不显示「已选 N 项」（删除确认框里有条数）。
+         批量态整行换成批量栏：全选/取消全选 → 下载▾（v4.0.8 起）→ 删除 → 取消，不显示「已选 N 项」（删除确认框里有条数）。
          第二行：状态分段，左右各留 12px、横向滑动（v3.3.2 起由贴边改回留白，issue #144）。
          日期范围筛选在移动端不渲染，进入移动端时的清空见 watch(isMobile)。
          这一支用不着桌面那套「左槽叠放」：移动端是普通文档流，工具栏高度变了也不会挤压列表，
@@ -824,6 +847,18 @@ onBeforeUnmount(() => {
     <div v-if="isMobile" class="logs-mobile-toolbar dd-rise" style="--dd-i: 0">
       <div v-if="canOperateLogs && selectedIds.length > 0" class="dd-mobile-batch-bar dd-scroll-row">
         <el-button @click="toggleSelectAll(!allSelectedOnPage)">{{ allSelectedOnPage ? '取消全选' : '全选' }}</el-button>
+        <!-- 批量下载（issue #196）：主体 zip、菜单里合并成一个文本。size 同样要显式给 default，
+             DdSplitButton 默认是 small，不给就比同排按钮矮 8px -->
+        <DdSplitButton
+          label="下载"
+          type="default"
+          size="default"
+          :icon="Download"
+          :items="batchDownloadItems"
+          :disabled="batchDownloading"
+          @click="handleBatchDownload('zip')"
+          @command="onBatchDownloadCommand"
+        />
         <el-button type="danger" :icon="Delete" @click="handleBatchDelete">删除</el-button>
         <el-button :icon="Close" @click="clearSelection">取消</el-button>
       </div>
@@ -868,7 +903,7 @@ onBeforeUnmount(() => {
            观察者没有选择列、永远勾不动，批量区对他直接 v-if 掉（见下），左槽高度恒等于筛选区高度——
            同样是个常数，高度不变式一样成立，而且不用替一支永远看不到的按钮排白让出高度。
            这一点是必须的——本页筛选区宽约 1251px（日期选择器就占 630px），窄窗口下会换成两行（实测 88px），
-           而批量条永远只有一行（39px）。若像以前那样只留一支在 DOM 里，勾选那一刻左槽会矮 49px，
+           而批量条通常只有一行（39px；v4.0.8 起平板宽度下也会换行，见样式里 .batch-actions 的注释）。若像以前那样只留一支在 DOM 里，勾选那一刻左槽会矮 49px，
            dd-fixed-page 下 .table-card 是 flex:1 1 0，工具栏矮多少表格就立刻长多少 ⇒ 整个列表跳一下。
            换行点又由内容宽决定，而内容宽随侧栏展开/收起漂 156px（220px vs 64px），
            所以「按媒体查询锁一个固定高度」根本锁不住，只能让两支同时参与撑高。
@@ -915,6 +950,18 @@ onBeforeUnmount(() => {
           <!-- 顺序与 tasks / envs 两页对齐：「批量删除」在前、「取消选择」殿后。
                删除不放最右边缘，是因为那一侧最容易被甩动鼠标顺手点到，代价还不可逆；
                让无害的「取消选择」去当边缘那一个。 -->
+          <!-- 批量下载（issue #196）排在「批量删除」前：无害操作在前，与「先下下来再删」的使用顺序一致。
+               这里的 size="default" 不是和上面那句「不写 size」唱反调：DdSplitButton 自己的默认值是 small（24px），
+               el-button 不写 size 才是 EP default 32px；要和同排按钮同高，这个组件就得显式给 default。 -->
+          <DdSplitButton
+            label="批量下载"
+            type="default"
+            size="default"
+            :items="batchDownloadItems"
+            :disabled="batchDownloading"
+            @click="handleBatchDownload('zip')"
+            @command="onBatchDownloadCommand"
+          />
           <el-button type="danger" @click="handleBatchDelete">批量删除</el-button>
           <el-button @click="clearSelection">取消选择</el-button>
         </div>
@@ -1447,10 +1494,22 @@ onBeforeUnmount(() => {
   // 不补这个下限它就贴在网格行顶端、中心线只有 16px，勾选后整排批量按钮会比右侧按钮高 3.5px。
   // 39px 本来就是左槽的 min-height，补上不会改变左槽高度，高度不变式照旧成立。
   min-height: 39px;
+  // v4.0.8 加了「批量下载」之后，平板宽度（约 780~840px，仍是桌面布局）下这一排装不下：
+  // 不换行就会顶破左槽、压到右区的「停止刷新 / 清理日志」上。照 tasks / envs 两页，装不下时换行。
+  // 换行只会让批量这一支在窄宽度下变高；它和筛选区仍叠在同一个格子里、都常驻 DOM，
+  // 左槽高度 = max(两支高度)，与勾没勾选无关，所以勾选 / 取消勾选时左槽高度依然不变。
+  // 移动端不渲染这一支（另有横滑的 .dd-mobile-batch-bar），不受影响。
+  flex-wrap: wrap;
 
   // 清零 EP 默认相邻按钮 12px 左外边距，间距统一由 gap 控制
   :deep(.el-button + .el-button) {
     margin-left: 0;
+  }
+
+  // split button 内部是两颗浮动按钮：被 flex 压窄时箭头会掉到主体下面。
+  // 不许它收缩，装不下就整颗换到下一行（DdSplitButton 的根节点就是 .el-dropdown，会带上本页的 scoped 属性）。
+  > .el-dropdown {
+    flex-shrink: 0;
   }
 }
 

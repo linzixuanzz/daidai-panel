@@ -1850,6 +1850,64 @@ route('GET', '/tasks/:id/log-files/archive-ticket', (ctx) => {
   }
 })
 
+// /logs 页勾选批量下载（issue #196）的换票端点，口径照抄 handler/log_batch_archive.go。
+// 静态路径进 exactRoutes，优先于 `/logs/:id`，不会被当成「id = archive-ticket」的日志详情。
+// text：用演示日志拼出真实的合并文本（按开始时间升序，每条前一行标题，与服务端逐字同形），走 rawLogTicket 的 data: URL；
+// zip：浏览器里拼真 zip 不值得，照 `/tasks/:id/log-files/archive-ticket` 给 22 字节空 zip。
+route('GET', '/logs/archive-ticket', (ctx) => {
+  // ids 的校验与文案逐字抄服务端：逗号分隔、去空白、去重，任何一段不是正整数都算非法
+  const ids: number[] = []
+  for (const part of (ctx.params['ids'] ?? '').split(',')) {
+    const text = part.trim()
+    if (!text) continue
+    const id = /^\d+$/.test(text) ? Number(text) : 0
+    if (!id) badRequest('请选择要下载的日志')
+    if (!ids.includes(id)) ids.push(id)
+  }
+  if (ids.length === 0) badRequest('请选择要下载的日志')
+  if (ids.length > 200) badRequest('一次最多下载 200 条日志')
+  const format = (ctx.params['format'] ?? '').trim() || 'zip'
+  if (format !== 'zip' && format !== 'text') badRequest('不支持的下载格式，只能是 zip 或 text')
+
+  const logs = db()
+    .logs.filter((row) => ids.includes(row.id))
+    .sort((a, b) => new Date(a.started_at).getTime() - new Date(b.started_at).getTime() || a.id - b.id)
+  if (logs.length === 0) notFound('所选日志都没有可下载的内容')
+
+  const now = new Date()
+  const pad = (value: number) => String(value).padStart(2, '0')
+  // 本地时区的 YYYY-MM-DD HH:mm:ss，与服务端 StartedAt.Local() 同口径
+  const localTime = (date: Date) =>
+    `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+  const stamp = localTime(now).replace(/-/g, '').replace(' ', '-').replace(/:/g, '')
+
+  if (format === 'zip') {
+    return {
+      url: 'data:application/zip;base64,UEsFBgAAAAAAAAAAAAAAAAAAAAAAAA==',
+      filename: `执行日志-${stamp}.zip`,
+      // 演示环境给的是空 zip，size 仍按真实口径报未压缩总字节
+      size: logs.reduce((sum, log) => sum + new Blob([buildLogContent(log)]).size, 0),
+      file_count: logs.length,
+      expires_at: new Date(now.getTime() + 120 * 1000).toISOString(),
+      expires_in: 120,
+    }
+  }
+
+  const statusLabels: Record<number, string> = { 0: '成功', 1: '失败', 2: '运行中', 3: '已终止' }
+  const text = logs
+    .map((log) => {
+      const taskName = log.task_name || `task_${log.task_id}`
+      let header = `===== ${taskName}（任务 #${log.task_id}）· 日志 #${log.id} · 开始 ${localTime(new Date(log.started_at))} · ${statusLabels[log.status] ?? '未知'}`
+      // 没有耗时就整段不写，与服务端一致
+      if (log.duration != null) header += ` · 耗时 ${log.duration.toFixed(1)} 秒`
+      const body = buildLogContent(log)
+      // 正文没以换行结尾时补一个，条目之间再空一行
+      return `${header} =====\n${body}${body && !body.endsWith('\n') ? '\n' : ''}`
+    })
+    .join('\n')
+  return { ...rawLogTicket(`执行日志-${stamp}.txt`, text), file_count: logs.length }
+})
+
 // 日志详情返回的是【裸的 log 字典】，不是 { data: ... }（handler/log.go:214 直接 Success(result)）
 route('GET', '/logs/:id', (ctx) => {
   const log = db().logs.find((row) => row.id === intVar(ctx))

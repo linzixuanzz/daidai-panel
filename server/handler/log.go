@@ -496,6 +496,10 @@ func (h *LogHandler) RegisterRoutes(r *gin.RouterGroup) {
 		logs.DELETE("/batch", middleware.JWTAuth(), middleware.RequireUserToken(), middleware.RequireRole("operator"), h.BatchDelete)
 		logs.POST("/batch-delete", middleware.JWTAuth(), middleware.RequireUserToken(), middleware.RequireRole("operator"), h.BatchDelete)
 		logs.DELETE("/clean", middleware.JWTAuth(), middleware.RequireUserToken(), middleware.RequireRole("operator"), h.Clean)
+		// 勾选批量下载（issue #196）：与 raw-ticket / raw 同一套两步换票，鉴权与 /logs/:id 一致；
+		// 下载那条不挂 JWTAuth（浏览器原生下载带不了 Authorization 头），handler 内部先验票。
+		logs.GET("/archive-ticket", middleware.JWTAuth(), middleware.OpenAPIAccess("logs"), middleware.RequireRole("viewer"), h.BatchArchiveTicket)
+		logs.GET("/archive", h.DownloadBatchArchive)
 		logs.GET("/:id/stream", middleware.JWTAuth(), middleware.RequireUserToken(), middleware.RequireRole("viewer"), h.Stream)
 		logs.GET("/:id/raw-ticket", middleware.JWTAuth(), middleware.OpenAPIAccess("logs"), middleware.RequireRole("viewer"), h.RawDownloadTicket)
 		// 原始日志直传下载：浏览器原生下载无法携带 Authorization 头，所以这条路由不能挂 JWTAuth，
