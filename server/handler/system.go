@@ -638,11 +638,17 @@ var (
 	panelProcessExitDelay = 2 * time.Second
 )
 
+// panelServerProcess 表示当前进程是面板主程序（只有它会调 SetPanelExitRequester）。
+// `ddp update` 等 CLI 进程里它是 false：CLI 的 os.Executable() 是 ddp 自己，二进制更新绝不能把它当成要替换的面板程序（#195）。
+var panelServerProcess bool
+
 // SetPanelExitRequester 由面板主程序在启动时调用，必须早于 HTTP 服务与自动更新检查这些可能触发退出的协程，
 // 之后再接会有数据竞争。fn 为空时保持原样。
 func SetPanelExitRequester(fn func(code int)) {
 	if fn != nil {
 		panelProcessExit = fn
+		// 顺带标记「这是面板主程序进程」，与出口一起在启动早期设好，同样没有数据竞争。
+		panelServerProcess = true
 	}
 }
 

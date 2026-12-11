@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"os/exec"
@@ -27,6 +28,10 @@ import (
 const (
 	binaryUpdateProtectedConfig = "config.yaml"
 )
+
+// binaryUpdateProtectedItems：二进制更新时安装目录里绝不覆盖的项（本地配置、数据、日志、备份）。
+// Unix 替换脚本的跳过分支和 systemd 托管时的进程内就地安装共用这一份，改一处两边一起生效。
+var binaryUpdateProtectedItems = []string{binaryUpdateProtectedConfig, "Dumb-Panel", "data", "logs", "backups", ".env"}
 
 // binaryUpdateDownloadStallTimeout：下载更新包连续这么久没收到新数据就中止。做成变量是为了测试里改短。
 var binaryUpdateDownloadStallTimeout = 60 * time.Second
@@ -80,7 +85,7 @@ func buildBinaryPanelUpdatePlan(release *panelReleaseInfo) (*panelUpdatePlan, er
 	serverPIDFile := resolvePanelServerPIDFile()
 	serverPID := readPIDFileIfExists(serverPIDFile)
 
-	return &panelUpdatePlan{
+	plan := &panelUpdatePlan{
 		DeploymentType: panelUpdateDeploymentBinary,
 		ReleaseVersion: strings.TrimSpace(release.version()),
 		AssetName:      asset.Name,
@@ -92,7 +97,37 @@ func buildBinaryPanelUpdatePlan(release *panelReleaseInfo) (*panelUpdatePlan, er
 		CurrentPID:     os.Getpid(),
 		ServerPID:      serverPID,
 		ServerPIDFile:  serverPIDFile,
-	}, nil
+	}
+
+	// 只有面板主程序进程才知道「要替换的就是自己」。`ddp update`（CLI）进程里 os.Executable() 是 ddp 自己，
+	// 绝不能当成面板程序去替换，所以 CLI 下这几个字段全部留空、也不做 systemd 检测，行为与以前完全一致。
+	if panelServerProcess {
+		// Windows 的替换脚本不认这个字段，保持为空，Windows 行为不变。
+		if runtime.GOOS != "windows" {
+			plan.TargetExecutable = executablePath
+		}
+		// 面板是某个 systemd 服务的主进程时，改为进程内替换文件、按单元的 Restart 策略选退出码交给 systemd 拉起（#195）。
+		// 检测函数非 Linux 直接返回 nil，这里不再判平台，方便测试替换检测函数覆盖下面的映射。
+		if svc := detectPanelSystemdService(); svc != nil {
+			exitCode, ok := panelSystemdRestartExitCode(svc.Restart)
+			if !ok {
+				// Restart=no 等策略下面板退出就不会被拉起，点更新前就把原因和改法告诉用户，别等面板离线了才发现。
+				systemctlCmd := "sudo systemctl"
+				if svc.User {
+					systemctlCmd = "systemctl --user"
+				}
+				// 用专门的错误类型包一层（文案不变），上层据此原样抛给用户，不拼 Docker 的报错。
+				return nil, &panelSystemdRestartError{message: fmt.Sprintf("面板由 systemd 服务 %s 托管，但它的 Restart=%s，在线更新后面板退出就不会被重新拉起。请执行 %s edit %s，加入 [Service] 和 Restart=on-failure 两行，再重新更新", svc.Unit, svc.Restart, systemctlCmd, svc.Unit)}
+			}
+			// 就地安装一定要知道替换哪个文件（实际只会发生在 Linux 上）。
+			plan.TargetExecutable = executablePath
+			plan.SystemdUnit = svc.Unit
+			plan.SystemdUser = svc.User
+			plan.SystemdExitCode = exitCode
+		}
+	}
+
+	return plan, nil
 }
 
 func resolveBinaryReleaseTarget(goos, goarch string) (assetName, binaryName string, err error) {
@@ -190,6 +225,26 @@ func applyBinaryPanelUpdateArchive(plan *panelUpdatePlan, workDir, archivePath, 
 	packageRoot, err := findBinaryUpdatePackageRoot(extractDir, plan.BinaryName)
 	if err != nil {
 		failPanelBinaryUpdate(options, err)
+		return
+	}
+
+	// systemd 托管：helper 子进程和面板在同一个服务 cgroup 里，面板一退出它就会被 systemd 一起杀掉（#195），
+	// 所以改为在本进程里替换文件，再按单元的 Restart 策略选退出码退出，由 systemd 拉起新版（与「重启面板」同一约定）。
+	if plan.SystemdUnit != "" {
+		panelUpdater.setRunning("scheduling", "正在替换面板程序与前端文件")
+		log.Printf("[panel-update] systemd 服务 %s 托管，进程内替换面板程序 %s（安装目录 %s）", plan.SystemdUnit, plan.TargetExecutable, plan.InstallDir)
+		if err := installBinaryUpdateInPlace(plan, packageRoot); err != nil {
+			log.Printf("[panel-update] 进程内替换失败，面板继续以旧版运行: %v", err)
+			failPanelBinaryUpdate(options, err)
+			return
+		}
+		log.Printf("[panel-update] 已替换 %s，1.5 秒后以退出码 %d 退出，由 systemd 服务 %s 拉起新版", plan.TargetExecutable, plan.SystemdExitCode, plan.SystemdUnit)
+		panelUpdater.setRestarting(fmt.Sprintf("已替换面板程序与前端，正在由 systemd 服务 %s 重启面板", plan.SystemdUnit))
+		go func() {
+			time.Sleep(1500 * time.Millisecond)
+			// 同样只走 panelProcessExit：main 完整关停后按这个退出码退出，systemd 看到它才会重启服务。
+			panelProcessExit(plan.SystemdExitCode)
+		}()
 		return
 	}
 
@@ -571,6 +626,54 @@ if command -v systemctl >/dev/null 2>&1; then
 fi
 `, serviceName, shellQuote(serviceName))
 	}
+	// 收尾：给新程序加执行权限并在安装目录里启动它。
+	launchBlock := fmt.Sprintf(`
+chmod +x "$DEST/$BINARY" 2>/dev/null || true
+cd "$DEST"
+if [ ! -x "./$BINARY" ]; then
+  log "target binary is not executable: $DEST/$BINARY"
+  exit 1
+fi
+%s
+
+log "start new panel process: $BINARY"
+nohup "./$BINARY" >/dev/null 2>&1 &
+`, systemdStartBlock)
+	skipPackagedBinaryBlock := ""
+	// 面板程序被改过名（例如 systemd 模板里的 daidai-server）时，包里的 $BINARY 不再原样复制进安装目录，
+	// 而是循环后以「cp 到 .new → chmod → mv -f」装到实际运行的程序路径，再启动那个路径（#195）。
+	// TargetExecutable 为空（ddp update 等 CLI）或没改名时不进这里，生成的脚本与以前逐字一致。
+	if plan.TargetExecutable != "" && plan.TargetExecutable != filepath.Join(plan.InstallDir, plan.BinaryName) {
+		skipPackagedBinaryBlock = `
+  if [ "$name" = "$BINARY" ]; then
+    log "skip packaged binary, install it to the running program path later: $name"
+    continue
+  fi`
+		launchBlock = fmt.Sprintf(`
+TARGET=%s
+log "install $BINARY to $TARGET"
+if ! cp "$SRC/$BINARY" "$TARGET.new"; then
+  log "copy $BINARY to $TARGET.new failed"
+  rm -f "$TARGET.new"
+  exit 1
+fi
+chmod +x "$TARGET.new" 2>/dev/null || true
+if ! mv -f "$TARGET.new" "$TARGET"; then
+  log "replace $TARGET failed"
+  rm -f "$TARGET.new"
+  exit 1
+fi
+cd "$DEST"
+if [ ! -x "$TARGET" ]; then
+  log "target binary is not executable: $TARGET"
+  exit 1
+fi
+%s
+
+log "start new panel process: $TARGET"
+nohup "$TARGET" >/dev/null 2>&1 &
+`, shellQuote(plan.TargetExecutable), systemdStartBlock)
+	}
 	body := fmt.Sprintf(`#!/bin/sh
 set -eu
 PID=%d
@@ -614,28 +717,17 @@ for item in "$SRC"/* "$SRC"/.[!.]* "$SRC"/..?*; do
   [ -e "$item" ] || continue
   name=$(basename "$item")
   case "$name" in
-    %s|Dumb-Panel|data|logs|backups|.env)
+    %s)
       log "skip protected item: $name"
       continue
       ;;
-  esac
+  esac%s
   if [ "$name" = "web" ] && [ -e "$DEST/web" ]; then
     rm -rf "$DEST/web"
   fi
   cp -R "$item" "$DEST/"
 done
-
-chmod +x "$DEST/$BINARY" 2>/dev/null || true
-cd "$DEST"
-if [ ! -x "./$BINARY" ]; then
-  log "target binary is not executable: $DEST/$BINARY"
-  exit 1
-fi
-%s
-
-log "start new panel process: $BINARY"
-nohup "./$BINARY" >/dev/null 2>&1 &
-`, plan.CurrentPID, plan.ServerPID, shellQuote(sourceRoot), shellQuote(plan.InstallDir), shellQuote(plan.BinaryName), shellQuote(logPath), systemdStopBlock, binaryUpdateProtectedConfig, systemdStartBlock)
+%s`, plan.CurrentPID, plan.ServerPID, shellQuote(sourceRoot), shellQuote(plan.InstallDir), shellQuote(plan.BinaryName), shellQuote(logPath), systemdStopBlock, strings.Join(binaryUpdateProtectedItems, "|"), skipPackagedBinaryBlock, launchBlock)
 
 	if err := os.WriteFile(scriptPath, []byte(body), 0o755); err != nil {
 		return "", fmt.Errorf("写入更新脚本失败: %w", err)

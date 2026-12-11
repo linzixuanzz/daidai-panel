@@ -4,7 +4,13 @@
 
 ## 安装步骤
 
-1. 下载二进制 `daidai-server` 与前端静态资源到 `/opt/daidai-panel`。
+1. 把 Release 里的 `daidai-linux-<架构>.tar.gz` 解压到 `/opt/daidai-panel`，再把里面的 `daidai-linux-<架构>` 改名为 `daidai-server`（与单元里的 `ExecStart` 一致）：
+   ```bash
+   sudo mkdir -p /opt/daidai-panel
+   sudo tar -xzf daidai-linux-amd64.tar.gz -C /opt/daidai-panel
+   sudo mv /opt/daidai-panel/daidai-linux-amd64 /opt/daidai-panel/daidai-server
+   ```
+   命令里的 `amd64` 换成你机器的架构（`arm64`、`386`、`armv7`）。压缩包里还有 `ddp`、`config.yaml` 和 `web/`，原样留在同一目录。
 2. 复制 systemd 单元：
    ```bash
    sudo cp daidai-panel.service /etc/systemd/system/daidai-panel.service
@@ -21,6 +27,13 @@
    sudo systemctl enable --now daidai-panel
    sudo systemctl status daidai-panel
    ```
+
+## 面板内在线更新
+
+自 `v4.0.8` 起，面板发现自己由 systemd 服务托管时，在线更新（含「上传更新包」）会直接替换服务实际运行的程序（也就是 `ExecStart` 指向的 `daidai-server`，改过名也可以）和 `web/`，`config.yaml` 与数据目录不动，然后退出交给 systemd 拉起新版。所以：
+
+- 单元里要保留 `Restart=on-failure`（或 `always`）。改成 `no` 时面板会在点更新前就提示，不会更新到一半离线。
+- 用 `User=daidai` 运行时，`/opt/daidai-panel` 要对该用户可写（第 3 步的 `chown -R` 已经做了），否则会提示安装目录不可写，面板继续以旧版运行。
 
 ## 飞牛 OS / 群晖等 NAS 注意事项
 

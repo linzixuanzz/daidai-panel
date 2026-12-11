@@ -39,6 +39,9 @@ func newSystemStopPanelTestEnv(t *testing.T, magiskRuntime bool, shellVersion st
 	exitCodes := make(chan int, 4)
 	previousExit := panelProcessExit
 	previousDelay := panelProcessExitDelay
+	// 用例里调 SetPanelExitRequester 会顺带把 panelServerProcess 置 true（#195），一并还原，
+	// 免得同包后面的用例构建更新方案时被当成面板主程序去探测 systemd。
+	previousServerProcess := panelServerProcess
 	panelProcessExit = func(code int) { exitCodes <- code }
 	panelProcessExitDelay = time.Millisecond
 
@@ -46,6 +49,7 @@ func newSystemStopPanelTestEnv(t *testing.T, magiskRuntime bool, shellVersion st
 		magiskStopFlagPathForTest = previousFlagPath
 		panelProcessExit = previousExit
 		panelProcessExitDelay = previousDelay
+		panelServerProcess = previousServerProcess
 	})
 
 	// IsMagiskModuleRuntime 优先看这个环境变量（空串等于「不是模块版」），

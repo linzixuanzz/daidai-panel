@@ -85,7 +85,15 @@ type panelUpdatePlan struct {
 	CurrentPID    int
 	ServerPID     int
 	ServerPIDFile string
-	Watchtower    watchtowerRuntimeConfig
+	// 下面四个只在二进制部署、且由面板主程序进程（不是 ddp update）构建方案时填写（#195）：
+	// TargetExecutable 是实际运行的面板程序路径（可能被改过名，例如 systemd 模板里的 daidai-server）；
+	// SystemdUnit 非空表示面板是该 systemd 服务的主进程，更新改为进程内替换文件后以 SystemdExitCode 退出、由 systemd 拉起；
+	// SystemdUser 表示是用户级实例（systemctl --user）。
+	TargetExecutable string
+	SystemdUnit      string
+	SystemdUser      bool
+	SystemdExitCode  int
+	Watchtower       watchtowerRuntimeConfig
 }
 
 type watchtowerRuntimeConfig struct {
@@ -502,6 +510,12 @@ func buildPanelUpdatePlanForRelease(release *panelReleaseInfo) (*panelUpdatePlan
 	if binaryErr == nil {
 		binaryPlan.UpdateManager = panelUpdateManagerPanel
 		return binaryPlan, nil
+	}
+	// systemd 的 Restart 策略报错必须原样抛给用户：被 systemd 托管已经说明这是二进制部署，
+	// 再在前面拼一句 Docker 的报错只会误导裸机用户（#195）。
+	var systemdRestartErr *panelSystemdRestartError
+	if errors.As(binaryErr, &systemdRestartErr) {
+		return nil, binaryErr
 	}
 
 	return nil, fmt.Errorf("%s；二进制后台更新也不可用：%s", dockerErr.Error(), binaryErr.Error())

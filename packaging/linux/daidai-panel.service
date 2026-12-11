@@ -44,6 +44,7 @@ Environment=PYTHONUSERBASE=
 # Environment=SERVER_PORT=5700
 
 # === 进程管理 ============================================================
+# 在线更新靠它把新版拉起来，不要改成 no
 Restart=on-failure
 RestartSec=3s
 # 关闭超时：面板 8 秒内自行退出，这里只是余量
