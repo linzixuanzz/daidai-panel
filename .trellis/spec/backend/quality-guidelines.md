@@ -6782,3 +6782,74 @@ default:
 	plan.ScriptArgs = append(remainder, plan.ScriptArgs...)
 	plan.Mode = commandModeNormal
 ```
+
+## 场景：systemd 托管的二进制部署进程内更新、执行日志勾选批量下载（v4.0.8，#195 #196）
+
+### 1. Scope / Trigger
+- #195：二进制部署按 `packaging/linux/daidai-panel.service` 用 systemd 托管时，在线更新一律失败、面板离线。三层原因：helper 脚本是面板子进程、同在服务 cgroup，面板一退出就被 `KillMode=control-group` 一起杀掉；面板以 0 退出，`Restart=on-failure` 不拉起；脚本只认包里的 `daidai-linux-<arch>`，不认模板里改过名的 `daidai-server`。
+- #196：`/logs` 全部日志页要能勾选多条一次下载（用户要整份发给 AI），此前只有单任务打包。
+
+### 2. Signatures
+- `var panelServerProcess bool`（`system.go`）：只在 `SetPanelExitRequester(fn != nil)` 里置 true；`ddp update` 等 CLI 进程恒为 false。
+- `var detectPanelSystemdService = defaultDetectPanelSystemdService`（`system_update_systemd.go`，测试可替换）→ `*panelSystemdService{Unit, User, Restart}`，未托管返回 nil。
+- 纯函数：`parsePanelSystemdUnitFromCgroup(content) (unit, user, ok)`、`parseSystemctlShowMainPIDRestart(output) (mainPID, restart)`、`panelSystemdRestartExitCode(restart) (code, ok)`。
+- `installBinaryUpdateInPlace(plan, packageRoot) error`；`panelSystemdRestartError`（Restart 策略拉不起来时的错误类型）。
+- `panelUpdatePlan` 新字段：`TargetExecutable`、`SystemdUnit`、`SystemdUser`、`SystemdExitCode`。
+- `var binaryUpdateProtectedItems`：Unix 脚本跳过分支与进程内安装共用。
+- `GET /logs/archive-ticket?ids=1,2,3&format=zip|text`（JWTAuth + OpenAPIAccess("logs") + viewer）→ `{url, filename, size, file_count, ...}`；`GET /logs/archive?ids=&format=&ticket=`（只认票据）。
+
+### 3. Contracts
+- systemd 检测只在 Linux 的面板主进程里做：`/proc/self/cgroup` 先看 v2 `0::` 行、叶子不是 `.service` 时退回 v1 `name=systemd` 行；路径里有 `user@*.service` 段 → `systemctl --user`；`systemctl show <unit> --property=MainPID,Restart` 限时 3 秒；**MainPID 必须等于 `os.Getpid()`** 才算托管（没有 pam_systemd 的 NAS 上，ssh 手动拉起的面板会落在 `sshd.service` 的 cgroup 里）。查询失败一律按未托管，走原 helper 路径。
+- Restart 映射：`always` / `on-failure` → 退出码 1；`on-success` → 0；其它（`no`、`on-abnormal`、`on-watchdog`、`on-abort`、未知）在**构建方案时**就报错，`buildPanelUpdatePlanForRelease` 识别 `panelSystemdRestartError` 后原样返回，不拼 Docker 那句前缀。
+- 托管时的更新：下载/上传包校验通过 → 阶段 `scheduling` 在本进程替换：先写 `<目标>.new`（写不进就是安装目录不可写，什么都没动）→ 遍历包根跳过保护项与包内程序（`web` 用 `replaceDirAtomically`，其它文件 `copyFilePreservingMode`，目录叠加，软链跳过）→ 最后 `rename(.new, 目标)`。任一步失败删 `.new`、面板继续以旧版运行。成功后 `setRestarting`，1.5 秒后 **只经** `panelProcessExit(SystemdExitCode)` 退出。
+- 未托管但面板程序改过名：helper 脚本跳过包内程序，循环后 `cp → .new → chmod → mv -f` 装到 `TargetExecutable` 并 `nohup` 它；`TargetExecutable` 为空（CLI）或没改名时，生成的脚本与 v4.0.7 逐字一致。Windows 脚本不动。
+- 批量下载：`ids` 逗号分隔、去空段、去重；任一段非正整数或去重后为空 → 400；去重后 > 200 → 400。查询按 `started_at, id` 升序。内容口径同 `Detail`：`Content` 非空就解压它（解压失败跳过该条，不回退 `LogPath`），否则 `LogPath` 经 `statRawLogFileWithinLogDir`。总量 > `maxArchiveBytes` → 400。资源串 `task-log-batch:<原样 format>:<原样 ids>`，下载端先验票再查库，并重新收集、重新查上限。
+- 文件名：下载 `执行日志-<YYYYMMDD-HHMMSS>.zip|.txt`；zip 内平铺 `<开始时间>_<任务名>_#<日志ID>.log`（经 `sanitizeDownloadFilename`，任务名里的 `/` 不会变目录）；text 每条前一行 `===== <任务名>（任务 #<任务ID>）· 日志 #<ID> · 开始 <本地时间> · <状态> · 耗时 <x.x> 秒 =====`，没有耗时整段不写，正文不以换行结尾时补一个，条目间空一行。
+- 前端：桌面批量栏「批量下载」split button（主体 zip，菜单「合并为一个文本文件」）排在「批量删除」前，移动端「下载」；下载后不清空勾选。`DdSplitButton` 默认 `size="small"`，与 32px 的 `el-button` 同排必须显式 `size="default"`。日志页 `.batch-actions` 带 `flex-wrap: wrap` + `> .el-dropdown { flex-shrink: 0 }`（与 tasks / envs 一致）。
+
+### 4. Validation & Error Matrix
+| 情形 | 结果 |
+|---|---|
+| systemd 托管、`Restart=on-failure` / `always` | 进程内替换，退出码 1，systemd 拉起新版 |
+| systemd 托管、`Restart=on-success` | 进程内替换，退出码 0 |
+| systemd 托管、`Restart=no` 等 | `POST /system/update`（含上传包）400：「面板由 systemd 服务 X 托管，但它的 Restart=no……请执行 sudo systemctl edit X……」 |
+| 安装目录对运行用户不可写 | 失败提示可写性与 `chown -R`，旧版继续运行，可重试 |
+| MainPID 不是本进程 / systemctl 超时 / 非 Linux | 按未托管走 helper |
+| `ddp update` | 不做检测、`TargetExecutable` 为空，行为同 v4.0.7 |
+| `ids` 空、含 `0` / `abc` | 400「请选择要下载的日志」 |
+| 去重后 201 个 | 400「一次最多下载 200 条日志」 |
+| `format` 不是 zip / text | 400「不支持的下载格式，只能是 zip 或 text」 |
+| 所选都没有内容 | 404「所选日志都没有可下载的内容」 |
+| 改了 ids / format 再用旧票 | 401 |
+| zip 打开前文件被清理 / 写到一半出错 | 跳过该条 / 不写中央目录直接中止 |
+| text 打开前被清理 / 读失败 | 正文写「（日志文件已被清理）」/「（日志文件读取失败）」，继续下一条 |
+
+### 5. Good / Base / Bad Cases
+- Good：官方模板 + 改名的 `daidai-server`，面板内一键更新后 `NRestarts=1`、程序 sha 变了、旧 hash 前端文件清掉、`config.yaml` 原样、安装目录没有多出 `daidai-linux-<arch>`（v4.0.8 在 WSL 真 systemd 下实测）。
+- Base：nohup / 手动起的裸机部署，仍走 helper，程序没改名时脚本逐字不变。
+- Bad：沿用 helper 并改成 `setsid` / `systemd-run` 脱离 cgroup——仍要按 Restart 策略选退出码，还多一个外部依赖；或在 helper 里 `systemctl restart` 自己所在的服务，会把自己杀掉。
+
+### 6. Tests Required
+- `system_update_systemd_test.go`：cgroup v2 / v1 / 混合 / `user@` / scope 的表驱动；`systemctl show` 解析；Restart 映射；替换检测函数后的方案字段映射与 `Restart=no` 报错；`buildPanelUpdatePlanForRelease` 报错原样（不含「二进制后台更新也不可用」）；就地安装成功（保护项不动、web 整目录替换、无包名程序残留）与失败（旧程序不变、无 `.new`）；CLI 脚本与 v4.0.7 模板逐字相等；改名分支脚本内容，以及 Linux 上真跑一遍。
+- `log_batch_archive_test.go`：zip 含数据库与磁盘两种来源、条目名；text 时间顺序与标题行；票据绑定 ids / format；坏请求矩阵；签票后清理文件再下载会重新收集。
+- 改动 `SetPanelExitRequester` 的测试要在 Cleanup 里一并还原 `panelServerProcess`。
+
+### 7. Wrong vs Correct
+#### Wrong
+```go
+// systemd 托管时仍起 helper 子进程再以 0 退出：helper 随 cgroup 被杀，Restart=on-failure 也不拉起
+startBinaryUpdateHelper(scriptPath)
+panelProcessExit(0)
+```
+#### Correct
+```go
+if plan.SystemdUnit != "" {
+	if err := installBinaryUpdateInPlace(plan, packageRoot); err != nil {
+		failPanelBinaryUpdate(options, err) // 旧版继续运行
+		return
+	}
+	panelUpdater.setRestarting(...)
+	go func() { time.Sleep(1500 * time.Millisecond); panelProcessExit(plan.SystemdExitCode) }()
+	return
+}
+```
