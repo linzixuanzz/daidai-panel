@@ -1355,8 +1355,12 @@ route('GET', '/tasks/cron/templates', () => CRON_TEMPLATES)
  *    要复刻的话得整体移植 describe()，那属于另一件事，不要顺手在这里补半套。
  */
 route('POST', '/tasks/cron/parse', (ctx) => {
-  const expression = String(bodyObject(ctx)['expression'] ?? '').trim()
-  const times = nextRunTimes(expression, Date.now(), 5)
+  const body = bodyObject(ctx)
+  const expression = String(body['expression'] ?? '').trim()
+  // 与后端一致（#197）：count 不传或 ≤0 按 5 个，超过 100 截断到 100
+  const rawCount = Math.floor(Number(body['count']))
+  const count = Number.isFinite(rawCount) && rawCount > 0 ? Math.min(rawCount, 100) : 5
+  const times = nextRunTimes(expression, Date.now(), count)
   if (times.length === 0) {
     return { is_valid: false, error: '无法解析该 cron 表达式' }
   }

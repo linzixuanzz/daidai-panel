@@ -396,8 +396,11 @@ export const taskApi = {
     return request.post('/tasks/import', { tasks }) as Promise<{ message: string; errors: string[] }>
   },
 
-  cronParse(expression: string) {
-    return request.post('/tasks/cron/parse', { expression }) as Promise<any>
+  // count 可选（#197 预览更多）：只有传了才放进请求体，默认请求与老版本完全一致，后端按 5 个返回
+  cronParse(expression: string, count?: number) {
+    const body: { expression: string; count?: number } = { expression }
+    if (count !== undefined) body.count = count
+    return request.post('/tasks/cron/parse', body) as Promise<any>
   },
 
   cronTemplates() {
