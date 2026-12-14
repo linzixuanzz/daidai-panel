@@ -6,7 +6,7 @@ import { useUiStore } from '@/stores/ui'
 
 /** 浮窗展开时的轮询间隔：用户正盯着看，任务开始 / 结束要尽快反映出来 */
 const POLL_OPEN = 5_000
-/** 浮窗收起时的轮询间隔：只给顶栏胶囊和右下角小胶囊提供数字，30s 足够 */
+/** 浮窗收起时的轮询间隔：只给顶栏胶囊提供数字，30s 足够 */
 const POLL_CLOSED = 30_000
 /** 回到前台后的补刷延迟，理由同 stores/badges.ts：错开业务页自己的刷新 */
 const RESUME_DELAY = 300

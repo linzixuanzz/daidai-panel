@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { ArrowUp, Close, VideoPause } from '@element-plus/icons-vue'
+import { Close, VideoPause } from '@element-plus/icons-vue'
 import { taskApi, type TaskRunningItem } from '@/api/task'
 import { useAuthStore } from '@/stores/auth'
 import { useRunningStore } from '@/stores/running'
@@ -14,6 +14,8 @@ import { openAuthorizedEventStream, type EventStreamConnection } from '@/utils/s
 
 /**
  * 运行中浮窗（F6）。挂在 MainLayout，跨页面保持；展开状态读写 ui.dockOpen，数据读 useRunningStore()。
+ * 本组件只渲染展开后的浮窗面板，不渲染收起态入口：桌面端和移动端统一从顶栏的运行中胶囊（MainLayout 的 .header-runcap）打开。
+ * v4.0.9（#199）起移动端也不再在右下角放悬浮胶囊，它会压住列表底部的分页器。
  *
  * 实时日志只给列表里的【前 2 个】任务开 SSE（`/api/v1/logs/:taskId/stream`）：
  * HTTP/1.1 下同一个域名最多 6 条并发连接，日志流是长连接，开多了会把页面自己的请求挤到排队。
@@ -268,10 +270,6 @@ async function handleStop(item: TaskRunningItem) {
   }
 }
 
-// 桌面端顶栏已常驻 .header-runcap 入口，收起态不再于右下角渲染冗余悬浮胶囊，彻底避免遮挡页面底部分页栏；
-// 仅在移动端收起态且有运行中任务时显示底部胶囊，方便单手展开。
-const showPill = computed(() => isMobile.value && !ui.dockOpen && running.count > 0)
-const pillText = computed(() => (running.count > 0 ? `${running.count} 个任务运行中` : '没有运行中的任务'))
 const restCount = computed(() => Math.max(0, running.count - MAX_STREAMS))
 
 onBeforeUnmount(() => {
@@ -336,12 +334,6 @@ onBeforeUnmount(() => {
           </div>
         </section>
       </Transition>
-
-      <button v-if="showPill" type="button" class="running-dock__pill dd-glass" :aria-expanded="ui.dockOpen" @click="ui.toggleDock()">
-        <span class="running-dock__dot" :class="{ 'is-running': running.count > 0 }" />
-        <span>{{ pillText }}</span>
-        <el-icon class="running-dock__chevron"><ArrowUp /></el-icon>
-      </button>
     </div>
   </Teleport>
 </template>
@@ -361,7 +353,7 @@ onBeforeUnmount(() => {
   flex-direction: column;
   align-items: flex-end;
   gap: 10px;
-  // 容器本身不挡点击，只有面板和胶囊能点
+  // 容器本身不挡点击，只有面板能点
   pointer-events: none;
 
   > * {
@@ -371,7 +363,7 @@ onBeforeUnmount(() => {
   &.is-mobile {
     top: auto;
     right: 12px;
-    // 移动端预留底部安全区，避免悬浮胶囊与展开浮窗贴底被系统手势条遮挡
+    // 移动端展开浮窗贴底显示，预留底部安全区，避免被系统手势条遮挡
     bottom: calc(12px + env(safe-area-inset-bottom));
     width: calc(100vw - 24px);
     max-width: none;
@@ -593,34 +585,6 @@ html.dd-screen-mode .running-dock {
   border-top: 1px solid var(--dd-divider, var(--el-border-color-lighter));
   font-size: 12px;
   color: var(--dd-text-3);
-}
-
-.running-dock__pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 10px;
-  height: 46px;
-  padding: 0 16px 0 14px;
-  border: var(--dd-border-width, 1px) solid var(--dd-border);
-  border-radius: var(--dd-radius-pill, 999px);
-  box-shadow: var(--dd-shadow-popper);
-  color: var(--dd-text);
-  font: inherit;
-  font-weight: 600;
-  cursor: pointer;
-
-  &:focus-visible {
-    outline: 2px solid var(--dd-accent-ring);
-    outline-offset: 2px;
-  }
-}
-
-.running-dock__chevron {
-  transition: transform 0.5s var(--dd-spring, ease);
-}
-
-.running-dock.is-open .running-dock__chevron {
-  transform: rotate(180deg);
 }
 
 // 桌面端从右上角顶栏下方滑落展开；移动端从底部滑出展开
