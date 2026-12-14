@@ -6853,3 +6853,31 @@ if plan.SystemdUnit != "" {
 	return
 }
 ```
+
+## 场景：cron 表达式「预览更多」、移动端不再渲染右下角运行中胶囊（v4.0.9，#197 #199）
+
+### 1. Scope / Trigger
+- #197：编辑任务时想看某条 cron 接下来的很多次执行时间（在线网站一般只给 5 次）。此前 `POST /tasks/cron/parse` 固定推算 5 个，前端只显示第 1 个。
+- #199：≤768px 时 `RunningDock.vue` 仍在右下角固定渲染「N 个任务运行中」胶囊，压住列表底部分页器；顶栏 `.header-runcap` 在所有宽度本来就有同一入口。
+
+### 2. Signatures
+- `POST /tasks/cron/parse` 请求体 `{expression, count?}`；`count` 为 int，可选。
+- 前端 `taskApi.cronParse(expression, count?)`：只有传了 `count` 才放进请求体。
+- `CronInput.vue`：`previews: Record<ruleId, CronPreviewState{open, loading, requested, times, exhausted, error}>`；`PREVIEW_STEP = 10`、`PREVIEW_MAX = 100`。
+
+### 3. Contracts
+- `count` 不传或 ≤0 → 5（与 v4.0.8 及以前逐字段一致，APP 与老前端不带它）；>100 → 截断为 100。演示站 `demo/adapter.ts` 同口径。
+- 低频表达式凑不满 `count` 时返回条数可以少于请求数（robfig 只往后找 5 年）；前端以「返回数 < 请求数」判定「之后没有更多」，不要假设一定凑满。
+- 预览弹层是受控 `el-popover`：打开时按 count=10 请求，「再看 10 次」整份重拉（不是追加），到 100 封顶。
+- 规则内容的**每一条**写入路径（手动输入 / 常用规则 / 随机时间 / 可视化编辑 / 删除规则 / 外部整批替换）都必须 `resetPreview`，弹层随状态删除而关闭；请求回来时核对「状态对象仍是同一个 + 表达式未变」，否则丢弃。新增写 `rule.expression` 的路径时同样要接上。
+- 状态对象先写进 `previews.value` 再取回来改：取回的才是 reactive 代理，直接改刚创建的裸对象不触发重渲染。
+- 弹层打开期间 Esc 只关弹层、不连带关掉外层任务弹窗（照 `DdFieldHelp.vue`：document 捕获阶段监听、输入法组字中的 Esc 放行）。受控弹层若被外层弹窗的 Esc 一起关掉，teleport 到 body 的气泡会残留。
+- 运行中浮窗的收起态入口只有顶栏 `.header-runcap`（桌面与移动端一致）；`RunningDock.vue` 只渲染展开后的面板。不要再加任何固定在视口底部的常驻胶囊——列表页的分页器都在底部。
+
+### 4. Tests Required
+- `server/handler/task_cron_test.go`：默认 / 0 / 负数 → 5；20 → 20；1000 → 100；`0 0 29 2 *` 不超过请求数；非法表达式 `is_valid=false` 且不带 `next_run_times`。
+- 前端无单测：`npm run build` + 浏览器实测（点开 10 条、连点到 100 条按钮消失、改表达式后弹层关闭、Esc 只关弹层；≤768px 有运行中任务时右下角无胶囊、顶栏入口能打开浮窗）。
+
+### 5. Wrong vs Correct
+- ❌ 后端把默认值也改成 10 或要求必填 `count` → APP 与老前端请求体不变，返回条数却变了。✅ 只在显式传 `count` 时生效。
+- ❌ 前端「再看 10 次」把新结果追加到旧列表 → 两次请求的「现在」不同，列表首尾会重复或错位。✅ 每次按新 count 整份替换。
