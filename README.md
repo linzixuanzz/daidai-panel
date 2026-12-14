@@ -47,16 +47,16 @@
 - **执行日志** — SSE 实时日志流（自动跟随最新输出，往上翻即暂停），历史日志查看与自动清理
 - **环境变量** — 分组管理、拖拽排序、敏感值默认遮蔽、批量导入导出（兼容青龙格式）
 - **订阅管理** — 自动从 Git 仓库拉取脚本，支持定期同步
-- **依赖管理** — 可视化安装/卸载 Python (pip)、Node.js (npm) 依赖，以及 **Linux 系统包**（自动识别 `apk` / `apt` / `dnf` / `yum` / `microdnf` / `zypper`）；页面工具条里还有管理员专用的网页版「系统命令行」（v4.0.4 起默认关闭，要在「系统设置 → 任务运行」打开并验证密码）
+- **依赖管理** — 可视化安装/卸载 Python、Node.js 依赖与 Linux 系统包，另有管理员专用的网页版「系统命令行」（默认关闭）
 - **通知推送** — Bark、Telegram、Server酱、企业微信、钉钉、飞书等 22 种渠道
 - **开放 API** — App Key / App Secret 认证，支持第三方系统对接
-- **MCP 服务** — 内置 MCP，Claude、Cursor 等 AI 客户端连上后可以直接查任务、看日志、巡检失败任务；分「只读 / 写入 / 执行代码」三档，管理员放开写入后还能运行任务、改变量，再放开执行档才能运行代码与脚本。只接受开放 API 应用凭据（应用要单独勾选「MCP 接入」），环境变量值一律遮蔽，打开开关需要验证密码（默认关闭，[使用说明](./docs/mcp.md)）
+- **MCP 服务** — 内置 MCP，Claude、Cursor 等 AI 客户端可直接查任务、看日志、巡检失败任务（默认关闭，[使用说明](./docs/mcp.md)）
 - **系统安全** — 双因素认证 (2FA)、IP 白名单、登录日志、多设备会话管理
 - **数据备份** — 一键备份与恢复，支持每天/每周/每月定时备份
 - **仪表板** — 健康分、需要关注（可一键重跑）、未来 24 小时调度、任务健康画像与执行趋势，卡片可拖拽排序并支持大屏模式；实时 CPU / 内存 / 磁盘监控
 
 <details>
-<summary><b>展开：逐模块的完整能力清单（订阅的白名单 / 黑名单 / 依赖规则匹配细节在这里）</b></summary>
+<summary><b>展开：逐模块的完整能力清单（订阅的白名单 / 黑名单 / 依赖规则匹配细节、依赖管理支持的包管理器、MCP 权限分档在这里）</b></summary>
 
 ### 定时任务管理
 - 标准 Cron 表达式调度
@@ -100,11 +100,22 @@
   - 依赖规则同样参与检出：命中的文件会被拉取到脚本目录供主脚本调用，但**不会**建成定时任务（同时命中白名单的照常建，所以白名单留空时依赖规则不影响建任务），主脚本 require 的辅助库填这里即可，不必再塞进白名单。
   - 黑名单对两者都生效（其中的正则片段只让命中的文件不建任务，不减少落盘）；白名单留空时视为全部命中；如果「指定子目录」也没填，本来就检出完整仓库，依赖规则不起作用。
 
+### 依赖管理
+- 可视化安装/卸载 Python (pip)、Node.js (npm) 依赖
+- **Linux 系统包**：自动识别 `apk` / `apt` / `dnf` / `yum` / `microdnf` / `zypper`
+- 页面工具条里有管理员专用的网页版「系统命令行」（v4.0.4 起默认关闭，要在「系统设置 → 任务运行」打开并验证密码）
+
 ### 消息推送
 - 22 种主流推送渠道
 - 任务执行结果通知
 - 系统事件告警
 - 自定义推送模板
+
+### MCP 服务
+- 内置 MCP，Claude、Cursor 等 AI 客户端连上后可以直接查任务、看日志、巡检失败任务
+- 分「只读 / 写入 / 执行代码」三档：管理员放开写入后还能运行任务、改变量，再放开执行档才能运行代码与脚本
+- 只接受开放 API 应用凭据（应用要单独勾选「MCP 接入」），环境变量值一律遮蔽
+- 打开开关需要验证密码（默认关闭），详见 [使用说明](./docs/mcp.md)
 
 ### 系统设置
 - 双因素认证 (2FA / TOTP)
@@ -142,7 +153,17 @@
 
 面板官方推荐用 Docker 部署。下面的例子默认浏览器访问 `http://宿主机IP:5700`。
 
-### 一键启动（Alpine 运行时）
+### 一条命令先跑起来
+
+```bash
+docker run -d --name daidai-panel --restart unless-stopped -p 5700:5700 \
+  -v "$(pwd)/Dumb-Panel:/app/Dumb-Panel" -e TZ=Asia/Shanghai \
+  linzixuanzz/daidai-panel:latest
+```
+
+打开 `http://宿主机IP:5700` 创建管理员即可。这种方式没有面板内一键更新，长期使用推荐下面的 compose：在同一目录下先 `docker rm -f daidai-panel` 删掉这个容器再起 compose，数据目录相同，可直接沿用。
+
+### 长期使用（推荐，带面板内一键更新）
 
 ```yaml
 # docker-compose.yml
@@ -193,9 +214,16 @@ docker compose up -d
 
 首次访问 `http://localhost:5700` 会进入管理员初始化。
 
-> ⚠️ **Watchtower 必须是 `v1.20.0`（2026-07-21 发布）或更新的版本，否则面板里的「检查系统更新」用不了。**<br>
-> 上面这份配置用的 `WATCHTOWER_HTTP_API_ENDPOINTS=update` 是 `v1.20.0` 才引入的环境变量，更早的版本只认命令行参数 `--http-api-update`。而 Watchtower 遇到不认识的环境变量是**静默忽略**的 —— 容器照常启动、日志也不报错，但 HTTP API 的 8080 端口从头到尾没打开，面板一点更新就只会拿到 `connection refused`。<br>
-> 更容易踩的是第二点：Watchtower 自己打了 `com.centurylinklabs.watchtower.enable=false`（避免自己管自己），**所以它不会自我更新** —— 本地那份 `latest` 是哪天拉的就一直停在哪天的版本。**凡是在 `v1.20.0` 之前就部署过 Watchtower 的用户，升级面板后请先手动拉一次新镜像再重建它**：
+> ⚠️ **Watchtower 必须是 `v1.20.0` 或更新的版本**，否则面板里的「检查系统更新」用不了。以前部署过 Watchtower 的，先执行 `docker compose pull watchtower && docker compose up -d watchtower`（原因和确认版本的方法见下方折叠块）。
+
+<details>
+<summary><b>展开：Watchtower 为什么必须 v1.20.0+、怎么确认版本 · 这份 compose 每一条在做什么 · Docker Hub 太慢怎么换镜像源 · 不想自动更新怎么删掉 Watchtower · docker run 等价写法</b></summary>
+
+**Watchtower 必须是 `v1.20.0`（2026-07-21 发布）或更新的版本，否则面板里的「检查系统更新」用不了。**
+
+上面这份配置用的 `WATCHTOWER_HTTP_API_ENDPOINTS=update` 是 `v1.20.0` 才引入的环境变量，更早的版本只认命令行参数 `--http-api-update`。而 Watchtower 遇到不认识的环境变量是**静默忽略**的 —— 容器照常启动、日志也不报错，但 HTTP API 的 8080 端口从头到尾没打开，面板一点更新就只会拿到 `connection refused`。
+
+更容易踩的是第二点：Watchtower 自己打了 `com.centurylinklabs.watchtower.enable=false`（避免自己管自己），**所以它不会自我更新** —— 本地那份 `latest` 是哪天拉的就一直停在哪天的版本。**凡是在 `v1.20.0` 之前就部署过 Watchtower 的用户，升级面板后请先手动拉一次新镜像再重建它**：
 
 ```bash
 docker compose pull watchtower
@@ -205,10 +233,7 @@ docker compose up -d watchtower
 docker logs daidai-watchtower 2>&1 | head -n 5
 ```
 
-> 走国内镜像加速站的话还要留意：加速站上的 `latest` 有可能是很旧的缓存。`pull` 完版本仍然偏低时，可以临时改拉具体版本（例如 `nickfedor/watchtower:1.21.2`），或者临时直连 Docker Hub 拉一次。
-
-<details>
-<summary><b>展开：这份 compose 每一条在做什么 · Docker Hub 太慢怎么换镜像源 · 不想自动更新怎么删掉 Watchtower · docker run 等价写法</b></summary>
+走国内镜像加速站的话还要留意：加速站上的 `latest` 有可能是很旧的缓存。`pull` 完版本仍然偏低时，可以临时改拉具体版本（例如 `nickfedor/watchtower:1.21.2`），或者临时直连 Docker Hub 拉一次。
 
 如果 Docker Hub 访问慢，可以设置一次 `DAIDAI_PANEL_IMAGE`，让 `image` 和 `IMAGE_NAME` 同时使用你信任的镜像加速地址；README 默认不再内置固定第三方镜像源。也可以到 [容器镜像监控](https://status.anye.xyz/) 查看更多 Docker Hub 镜像加速源状态，再选择可用地址填写。
 
