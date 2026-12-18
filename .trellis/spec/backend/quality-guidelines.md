@@ -6881,3 +6881,41 @@ if plan.SystemdUnit != "" {
 ### 5. Wrong vs Correct
 - ❌ 后端把默认值也改成 10 或要求必填 `count` → APP 与老前端请求体不变，返回条数却变了。✅ 只在显式传 `count` 时生效。
 - ❌ 前端「再看 10 次」把新结果追加到旧列表 → 两次请求的「现在」不同，列表首尾会重复或错位。✅ 每次按新 count 整份替换。
+
+## 场景：单个任务日志文件勾选打包下载、任务健康画像展开行布局（v4.0.10，#201 #202）
+
+### 1. Scope / Trigger
+- #202：单个任务的「日志文件」弹窗此前只能打包全部或最近 7/30 天，用户想只把今天或某几次执行的日志勾选打包发给 AI。
+- #201：任务表展开行（`TaskHealthPanel.vue`）三栏平分 `1fr`，宽屏下左侧 13 周热力格被拉得过高，而中间「耗时趋势」写死 `height: 84px`、右侧「最近一次日志」只取 8 行且 `max-height: 150px`，导致右侧两张卡下半截大片留白。
+
+### 2. Signatures
+- `POST /tasks/:id/log-files/archive-ticket`（挂在 `tasks` 组，`JWTAuth + OpenAPIAccess("tasks") + RequireRole("viewer")`，`handler/log_archive_download.go`）：请求体 `{"paths": string[], "format"?: "zip" | "text"}`；返回 `{url, filename, size, file_count, expires_at, expires_in}`。
+- `GET /tasks/:id/log-files/archive?selection=<32hex>&ticket=<ticket>`（仍只认票据）：沿用既有路由，`selection` 与 `start`/`end` 互斥。
+- 内存快照表：`taskLogArchiveSelectionMu` + `taskLogArchiveSelections`（上限 `maxArchiveSelections = 128`，TTL `rawLogTicketTTL + 5s`，请求体上限 `maxArchiveTicketBodyBytes = 1 MiB`）。
+- 前端：`taskApi.createLogArchiveSelectionTicket(id, paths, format)`；两处日志文件弹窗（`web/src/views/tasks/components/LogFileBrowser.vue` 与 `web/src/views/logs/index.vue` 的 `showFileBrowser`）同步支持勾选/全选。
+
+### 3. Contracts
+- 既有 `GET /tasks/:id/log-files/archive-ticket` 与不带 `selection` 的 `GET /tasks/:id/log-files/archive` 逐字节保持不变。
+- `POST` 选票原因：最多可勾 2000 个文件，含中文任务名的相对路径拼在 GET 查询串里会迅速撞 nginx 默认 8KB 上限；因此由 `POST` 写入 120 秒有界内存表并签发短 `selection` ID（16 字节 `crypto/rand` hex）。
+- 白名单与排序：`resolveSelectedTaskLogArchive` 以 `service.ListLogFiles(taskID, logDir)` 为唯一白名单（先直接匹配 `path`，未命中再经 `service.ResolveTaskLogPath` 解析后回查白名单），按规范路径去重、再经 `statRawLogFileWithinLogDir` 校验，最后按 `modTime ASC, relPath ASC` 升序排列。
+- 票据隔离：资源串前缀 `task-log-archive-selection:<taskID>:<selectionID>`，与整目录的 `task-log-archive:` 隔离，不可互换；下载端先验票再查内存表与磁盘，并重跑一次收集与上限校验。快照读取时不删除，保持与 `dlticket` 一致的 120 秒内可重试语义；超过上限时淘汰最早创建的条目。面板重启后快照丢失返回 401「下载票据已过期，请重新发起下载」。
+- 格式：`format` 缺省或 `zip` 返回 `application/zip`（`<任务名>-logs-<YYYYMMDD>.zip`，保留目录层级）；`text` 返回 `text/plain; charset=utf-8`（`<任务名>-logs-<YYYYMMDD>.txt`，每份前一行 `===== <relPath> · <YYYY-MM-DD HH:MM:SS> =====`，复用 `lastByteWriter` 补齐末尾换行，打开前消失写 `（日志文件已被清理）`，读取失败写 `（日志文件读取失败）`）。
+- 前端两处弹窗对所有可看日志的角色（含 `viewer`）展示复选框，不绑定 `canOperateLogs`；下载后保留勾选；关闭、切换任务或重开时清空；删除单个文件后移除对应键；`logs/index.vue` 切换移动/桌面布局时同步表选区。下拉菜单同时补充「今天」（`recentDaysParams(1)`）。
+- `TaskHealthPanel.vue` 仅对 `:not(.task-health--compact)` 生效，仪表板 `compact` 模式不变；`860~1199px` 两栏（日志占满下一行），`>=1200px` 三栏 `minmax(280px, 336px) minmax(0, 1fr) minmax(0, 1.35fr)`；趋势图 `flex: 1; min-height: 110px` 并补最短/最长页脚；日志尾部保留 20 行（12000 字符），三栏下 `position: absolute; inset: 0` 贴合剩余高度且默认滚到底部。
+
+### 4. Validation & Error Matrix
+- `POST` 无令牌 → 401；`id` 非法 / 非法 JSON / 请求体 > 1 MiB / `paths` 为空或全空白 / 去重后 > 2000 / `format` 非 `zip|text` / 未压缩总量 > 512 MiB → 400；所有路径均不在白名单（其它任务、穿越、非 `.log`、已清理）→ 404「所选日志文件不存在或已被清理」。
+- `GET` 携带 `selection` 但票据缺失、跨任务、篡改 `selection`、混用整目录票据 → 401；同时携带 `start` 或 `end` → 400；快照已过期或已被淘汰 → 401。
+
+### 5. Good / Base / Bad Cases
+- Good：倒序传 `["task_1/b.log", "a.log", "task_1/a.log"]` + `format: "text"` → 去重为 2 个文件、按修改时间升序合并输出。
+- Base：不传 `format` → 默认打包为 `zip`，字节与磁盘一致。
+- Bad：只传 `["task_2/secret.log", "../x.log", "task_1/note.txt"]` → 404，不泄露是否存在。
+
+### 6. Tests Required
+- `server/handler/log_archive_download_test.go`：`TestLogArchiveSelectionPacksOnlySelectedFiles`、`TestLogArchiveSelectionSupportsTextFormat`、`TestLogArchiveSelectionTicketSecurityAndValidation`、`TestLogArchiveSelectionSkipsDeletedFileAndReusesTicket`。
+- 前端无单测：`npm run build`、`npm run build:demo` + 浏览器核对展开行布局与文件弹窗。
+
+### 7. Wrong vs Correct
+- ❌ 把勾选的 `paths` 直接拼在 `GET /tasks/:id/log-files/archive?paths=...` 查询串里 → 几十个带中文任务名的文件就会触发 nginx `414`。✅ 走 `POST` 写入有界短期内存快照，URL 只带 32 位 hex `selection` 与 `ticket`。
+- ❌ 在 `TaskHealthPanel.vue` 三栏下只去掉日志的 `max-height` 而不做 `position: absolute; inset: 0` → 20 行日志会反过来把整行撑得比热力格还高。✅ 用外层 `flex: 1; position: relative` 包住绝对定位的 `<pre>`，严格对齐左侧热力格高度。
