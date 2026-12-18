@@ -21,9 +21,10 @@ const props = withDefaults(defineProps<{
 
 // 热力格固定取 13 周（91 天，正好是接口的默认值）
 const HEALTH_DAYS = 91
-// 日志尾部显示的行数，以及为了取尾部最多从正文末尾截多少字符（正文可能很大，不能整份 split）
-const LOG_TAIL_LINES = 8
-const LOG_TAIL_CHARS = 6000
+// 日志尾部显示的行数，以及为了取尾部最多从正文末尾截多少字符（正文可能很大，不能整份 split）。
+// 宽屏三栏下日志框会吃满与热力格卡片等高的区域，多保留一些尾部行避免下半截大片留白。
+const LOG_TAIL_LINES = 20
+const LOG_TAIL_CHARS = 12000
 // ESC 开头的 ANSI 控制序列，以及 ESC 被吞掉后残留的 [31m 这类裸序列
 const ANSI_PATTERN = /\x1b\[[0-9;?]*[A-Za-z]|\[(?:\d{1,3};)*\d{1,3}m/g
 
@@ -34,6 +35,7 @@ const healthError = ref('')
 const latestLog = ref<any>(null)
 const latestLogLoading = ref(false)
 const latestLogError = ref('')
+const logElRef = ref<HTMLElement | null>(null)
 
 // 请求序号：taskId 一变就自增，回来的响应序号对不上就丢掉。
 // taskApi.health 目前不收 AbortSignal（api/task.ts 本波不改），旧请求只能「回来后作废」；
@@ -183,12 +185,17 @@ const rateTone = computed(() => {
 const TREND_W = 300
 const TREND_H = 60
 const trend = computed(() => {
-  const runs = (health.value?.recent || []).filter(run => typeof run.duration === 'number')
+  const runs = (health.value?.recent || []).filter(
+    run => typeof run.duration === 'number' && Number.isFinite(run.duration) && run.duration >= 0,
+  )
   if (runs.length < 2) return null
-  const max = Math.max(...runs.map(run => run.duration as number), 0.001)
+  const durations = runs.map(run => run.duration as number)
+  const min = Math.min(...durations)
+  const maxRaw = Math.max(...durations)
+  const max = Math.max(maxRaw, 0.001)
   const points = runs.map((run, i) => {
     const x = (i / (runs.length - 1)) * TREND_W
-    // 上下各留 4 个单位，线不贴边
+    // 上下各留 4 个单位，线与圆点不贴边
     const y = TREND_H - 4 - ((run.duration as number) / max) * (TREND_H - 8)
     return { x, y, run }
   })
@@ -201,7 +208,7 @@ const trend = computed(() => {
     tone: runTone(p.run.status),
     title: `${runStatusText(p.run.status)} · ${formatDuration(p.run.duration)}`,
   }))
-  return { line, area, dots, count: runs.length }
+  return { line, area, dots, count: runs.length, min, max: maxRaw }
 })
 
 function runTone(status: number) {
@@ -245,6 +252,12 @@ const latestLogTone = computed(() => {
   if (status === 2) return 'run'
   return 'muted'
 })
+
+// 这里展示的是日志尾部，内容加载或切换后默认滚到底部，让最新几行直接露在视区内
+watch(logTail, (val) => {
+  if (!val || !logElRef.value) return
+  logElRef.value.scrollTop = logElRef.value.scrollHeight
+}, { flush: 'post', immediate: true })
 </script>
 
 <template>
@@ -298,31 +311,40 @@ const latestLogTone = computed(() => {
 
       <template v-if="!compact">
         <!-- 第二块：耗时趋势 -->
-        <section class="task-health__panel">
+        <section class="task-health__panel task-health__panel--trend">
           <header class="task-health__head">
             <span>耗时趋势（最近 {{ trend?.count || 20 }} 次）</span>
             <span class="task-health__faint">均值 {{ statItems[1]?.value }}</span>
           </header>
           <div v-if="healthLoading" class="task-health__placeholder">加载中…</div>
           <div v-else-if="!trend" class="task-health__placeholder">运行次数不足，暂时画不出趋势</div>
-          <div v-else class="task-health__trend">
-            <svg :viewBox="`0 0 ${TREND_W} ${TREND_H}`" preserveAspectRatio="none" aria-hidden="true">
-              <path class="task-health__trend-area" :d="trend.area" />
-              <path class="task-health__trend-line" :d="trend.line" vector-effect="non-scaling-stroke" />
-            </svg>
-            <i
-              v-for="dot in trend.dots"
-              :key="dot.key"
-              class="task-health__dot"
-              :class="`is-${dot.tone}`"
-              :style="{ left: dot.left, top: dot.top }"
-              :title="dot.title"
-            />
-          </div>
+          <template v-else>
+            <div class="task-health__trend">
+              <svg :viewBox="`0 0 ${TREND_W} ${TREND_H}`" preserveAspectRatio="none" aria-hidden="true">
+                <line class="task-health__trend-grid is-dashed" x1="0" :y1="4" :x2="TREND_W" :y2="4" vector-effect="non-scaling-stroke" />
+                <line class="task-health__trend-grid is-dashed" x1="0" :y1="TREND_H / 2" :x2="TREND_W" :y2="TREND_H / 2" vector-effect="non-scaling-stroke" />
+                <line class="task-health__trend-grid" x1="0" :y1="TREND_H" :x2="TREND_W" :y2="TREND_H" vector-effect="non-scaling-stroke" />
+                <path class="task-health__trend-area" :d="trend.area" />
+                <path class="task-health__trend-line" :d="trend.line" vector-effect="non-scaling-stroke" />
+              </svg>
+              <i
+                v-for="dot in trend.dots"
+                :key="dot.key"
+                class="task-health__dot"
+                :class="`is-${dot.tone}`"
+                :style="{ left: dot.left, top: dot.top }"
+                :title="dot.title"
+              />
+            </div>
+            <footer class="task-health__legend">
+              <span>最短 {{ formatDuration(trend.min) }} · 最长 {{ formatDuration(trend.max) }}</span>
+              <span>旧 → 新</span>
+            </footer>
+          </template>
         </section>
 
         <!-- 第三块：最近一次日志尾部 -->
-        <section class="task-health__panel">
+        <section class="task-health__panel task-health__panel--log">
           <header class="task-health__head">
             <span>最近一次日志</span>
             <span v-if="latestLog" class="task-health__log-meta">
@@ -332,7 +354,9 @@ const latestLogTone = computed(() => {
           </header>
           <div v-if="latestLogLoading" class="task-health__placeholder">加载中…</div>
           <div v-else-if="latestLogError" class="task-health__placeholder">{{ latestLogError }}</div>
-          <pre v-else-if="logTail" class="task-health__log">{{ logTail }}</pre>
+          <div v-else-if="logTail" class="task-health__log-wrap">
+            <pre ref="logElRef" class="task-health__log">{{ logTail }}</pre>
+          </div>
           <div v-else class="task-health__placeholder">这次运行没有输出</div>
         </section>
       </template>
@@ -343,11 +367,51 @@ const latestLogTone = computed(() => {
 <style scoped lang="scss">
 .task-health {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr));
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--dd-gap, 16px);
   min-width: 0;
   color: var(--dd-text);
   font-size: 13px;
+}
+
+// 完整版按视口分档（compact 模式在仪表板里独立，不走下面规则）：
+// - 860~1199px：热力格 + 趋势并排，日志占满下一行，避免两栏下日志半行孤悬；
+// - >=1200px：三栏同排，左栏按热力格自然宽收紧（不再平分 1fr 把方块拉得过高），
+//   把富余宽度让给趋势图和日志；三张卡等高，右侧两张内容区各自吃满高度，消除底部大片留白（#201）。
+@media (min-width: 860px) {
+  .task-health:not(.task-health--compact) {
+    grid-template-columns: minmax(280px, 336px) minmax(0, 1fr);
+
+    .task-health__heat {
+      max-width: 100%;
+    }
+
+    .task-health__panel--log {
+      grid-column: 1 / -1;
+    }
+  }
+}
+
+@media (min-width: 1200px) {
+  .task-health:not(.task-health--compact) {
+    grid-template-columns: minmax(280px, 336px) minmax(0, 1fr) minmax(0, 1.35fr);
+
+    .task-health__panel--log {
+      grid-column: auto;
+    }
+
+    // 三栏同排时，日志框绝对定位贴合 flex 剩余高度：既能和左侧热力格卡片严格等高，
+    // 又不会因为 20 行日志反过来把整行撑高。
+    .task-health__log-wrap {
+      min-height: 120px;
+    }
+
+    .task-health__log {
+      position: absolute;
+      inset: 0;
+      max-height: none;
+    }
+  }
 }
 
 // compact：只剩一块，不要卡片底，直接融进外层卡片
@@ -388,6 +452,7 @@ const latestLogTone = computed(() => {
 }
 
 .task-health__error {
+  grid-column: 1 / -1;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -467,8 +532,9 @@ html[data-dd-motion="rich"] .task-health__heat:not(.is-loading) .task-health__ce
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 6px 12px;
-  font-size: 12px;
+  gap: 4px 8px;
+  margin-top: auto;
+  font-size: 11.5px;
   color: var(--dd-text-3);
 }
 
@@ -476,11 +542,11 @@ html[data-dd-motion="rich"] .task-health__heat:not(.is-loading) .task-health__ce
   display: inline-flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 4px;
+  gap: 3px;
 
   .task-health__cell {
     width: 10px;
-    margin-left: 6px;
+    margin-left: 5px;
   }
 
   .task-health__cell:first-child {
@@ -489,16 +555,20 @@ html[data-dd-motion="rich"] .task-health__heat:not(.is-loading) .task-health__ce
 }
 
 .task-health__placeholder {
+  flex: 1;
   display: flex;
   align-items: center;
-  min-height: 84px;
+  justify-content: center;
+  min-height: 96px;
   font-size: 12px;
   color: var(--dd-text-3);
+  text-align: center;
 }
 
 .task-health__trend {
   position: relative;
-  height: 84px;
+  flex: 1;
+  min-height: 110px;
   // 左右各内缩 5px（正好等于 10px 圆点半径），让首尾圆点与折线端点对齐且不探出面板内容区
   margin: 0 5px;
 
@@ -507,6 +577,17 @@ html[data-dd-motion="rich"] .task-health__heat:not(.is-loading) .task-health__ce
     width: 100%;
     height: 100%;
     overflow: visible;
+  }
+}
+
+.task-health__trend-grid {
+  stroke: var(--dd-divider, var(--dd-border));
+  stroke-width: 1;
+  opacity: 0.7;
+
+  &.is-dashed {
+    stroke-dasharray: 3 3;
+    opacity: 0.55;
   }
 }
 
@@ -552,13 +633,27 @@ html[data-dd-motion="rich"] .task-health__heat:not(.is-loading) .task-health__ce
   &.is-muted { color: var(--dd-text-3); }
 }
 
+.task-health__log-wrap {
+  position: relative;
+  flex: 1;
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+}
+
 .task-health__log {
+  flex: 1;
+  min-width: 0;
   margin: 0;
-  max-height: 150px;
+  padding: 8px 10px;
+  max-height: 220px;
   overflow: auto;
+  border-radius: min(6px, var(--dd-radius-control));
+  // 用极浅的前景混色形成柔和内嵌底，亮暗 7 套主题下都能自然区分日志区与卡片底
+  background: color-mix(in srgb, var(--dd-text) 3%, transparent);
   font-family: var(--dd-font-mono);
   font-size: 12px;
-  line-height: 1.65;
+  line-height: 1.6;
   color: var(--dd-text-2);
   white-space: pre-wrap;
   word-break: break-all;
