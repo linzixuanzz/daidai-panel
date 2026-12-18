@@ -1854,6 +1854,20 @@ route('GET', '/tasks/:id/log-files/archive-ticket', (ctx) => {
   }
 })
 
+// 按勾选文件路径换票（issue #202），校验口径照抄 handler/log_archive_download.go。
+route('POST', '/tasks/:id/log-files/archive-ticket', (ctx) => {
+  requireTask(ctx)
+  const body = bodyObject(ctx)
+  const format = typeof body.format === 'string' ? body.format.trim() || 'zip' : 'zip'
+  if (format !== 'zip' && format !== 'text') badRequest('不支持的下载格式，只能是 zip 或 text')
+  const rawPaths = Array.isArray(body.paths) ? body.paths : []
+  const unique = new Set(rawPaths.filter((item): item is string => typeof item === 'string').map((item) => item.trim()).filter(Boolean))
+  if (unique.size === 0) badRequest('请选择要下载的日志文件')
+  if (unique.size > 2000) badRequest('本次共选择超过 2000 个文件（上限 2000 个文件 / 512.0 MB），请减少勾选数量后分批下载')
+  // 演示环境 GET /tasks/:id/log-files 恒返回空数组，因此任何勾选路径都按「不存在」返回 404
+  return notFound('所选日志文件不存在或已被清理')
+})
+
 // /logs 页勾选批量下载（issue #196）的换票端点，口径照抄 handler/log_batch_archive.go。
 // 静态路径进 exactRoutes，优先于 `/logs/:id`，不会被当成「id = archive-ticket」的日志详情。
 // text：用演示日志拼出真实的合并文本（按开始时间升序，每条前一行标题，与服务端逐字同形），走 rawLogTicket 的 data: URL；

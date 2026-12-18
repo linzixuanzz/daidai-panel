@@ -32,6 +32,8 @@ const authStore = useAuthStore()
 const logFiles = ref<any[]>([])
 const loading = ref(false)
 const selectedFile = ref<string | null>(null)
+const checkedFileKeys = ref<string[]>([])
+const checkedFileKeySet = computed(() => new Set(checkedFileKeys.value))
 const fileContent = ref('')
 const contentLoading = ref(false)
 // 右侧正文 <pre>，它自己就是滚动容器（.content-text 的 overflow-y:auto）
@@ -40,31 +42,60 @@ const contentTextRef = ref<HTMLElement>()
 const downloadingKey = ref<string | null>(null)
 // 打包下载同样只允许一个在飞，写法与 downloadingKey 一致
 const archiveDownloading = ref(false)
+let loadSeq = 0
 const { dialogFullscreen } = useResponsive()
 const canOperateLogs = computed(() => canOperate(authStore.user?.role))
 
 function getFileKey(file: any) {
-  return file?.path || file?.filename
+  return file?.path || file?.filename || ''
 }
 
 // 列表本来就带 size，总量直接在前端算，不用为了一行汇总再问后端要一次
 const totalBytes = computed(() => logFiles.value.reduce((sum, file) => sum + (Number(file?.size) || 0), 0))
+const checkedFiles = computed(() => logFiles.value.filter(file => checkedFileKeySet.value.has(getFileKey(file))))
+const checkedCount = computed(() => checkedFiles.value.length)
+const checkedTotalBytes = computed(() => checkedFiles.value.reduce((sum, file) => sum + (Number(file?.size) || 0), 0))
+const allChecked = computed(() => logFiles.value.length > 0 && checkedCount.value === logFiles.value.length)
+const someChecked = computed(() => checkedCount.value > 0 && !allChecked.value)
 
 const archiveOverLimit = computed(
   () => logFiles.value.length > MAX_ARCHIVE_FILES || totalBytes.value > MAX_ARCHIVE_BYTES
 )
+const checkedOverLimit = computed(
+  () => checkedCount.value > MAX_ARCHIVE_FILES || checkedTotalBytes.value > MAX_ARCHIVE_BYTES
+)
 
 const archiveLimitHint = computed(() => {
-  if (!archiveOverLimit.value) return ''
   // 上限那一半必须由 MAX_ARCHIVE_BYTES 现算：写死「512.0 MB」的话，以后调常量这行会静默变成谎话
   // （纯文案，没有任何测试守着，只能靠和常量绑死来保证不撒谎）
-  return `共 ${logFiles.value.length} 个文件 / ${formatBytes(totalBytes.value)}，超过打包上限（最多 ${MAX_ARCHIVE_FILES} 个文件 / ${formatBytes(MAX_ARCHIVE_BYTES)}），请改用「最近 7 天」或「最近 30 天」`
+  if (checkedCount.value > 0) {
+    if (!checkedOverLimit.value) return ''
+    return `已选 ${checkedCount.value} 个文件 / ${formatBytes(checkedTotalBytes.value)}，超过打包上限（最多 ${MAX_ARCHIVE_FILES} 个文件 / ${formatBytes(MAX_ARCHIVE_BYTES)}），请减少勾选数量或改用「下载今天全部」「下载最近 7 天」`
+  }
+  if (!archiveOverLimit.value) return ''
+  return `共 ${logFiles.value.length} 个文件 / ${formatBytes(totalBytes.value)}，超过打包上限（最多 ${MAX_ARCHIVE_FILES} 个文件 / ${formatBytes(MAX_ARCHIVE_BYTES)}），请减少范围或勾选部分文件后下载`
 })
 
-const archiveItems = computed<SplitButtonItem[]>(() => [
-  { key: 'last7', label: '最近 7 天', disabled: archiveDownloading.value },
-  { key: 'last30', label: '最近 30 天', disabled: archiveDownloading.value },
-])
+const archiveButtonLabel = computed(() => (
+  checkedCount.value > 0 ? `打包已选 (${checkedCount.value})` : '打包下载'
+))
+
+const archiveItems = computed<SplitButtonItem[]>(() => {
+  if (checkedCount.value > 0) {
+    return [
+      { key: 'selected-text', label: '合并为一个文本文件', disabled: archiveDownloading.value },
+      { key: 'today', label: '下载今天全部', divided: true, disabled: archiveDownloading.value },
+      { key: 'last7', label: '下载最近 7 天', disabled: archiveDownloading.value },
+      { key: 'last30', label: '下载最近 30 天', disabled: archiveDownloading.value },
+      { key: 'clear', label: '取消全选', divided: true },
+    ]
+  }
+  return [
+    { key: 'today', label: '今天', disabled: archiveDownloading.value },
+    { key: 'last7', label: '最近 7 天', disabled: archiveDownloading.value },
+    { key: 'last30', label: '最近 30 天', disabled: archiveDownloading.value },
+  ]
+})
 
 const renderedFileContent = computed(() => {
   let currentLine = ''
@@ -112,10 +143,14 @@ const renderedFileHtml = computed(() => {
   return ansiToHtml(normalizeAnsi(renderedFileContent.value))
 })
 
-watch(() => props.visible, (visible) => {
-  if (visible && props.taskId) {
-    loadLogFiles()
+watch(() => [props.visible, props.taskId] as const, ([visible, taskId]) => {
+  checkedFileKeys.value = []
+  if (visible && taskId) {
+    selectedFile.value = null
+    fileContent.value = ''
+    void loadLogFiles()
   } else {
+    loadSeq++
     logFiles.value = []
     selectedFile.value = null
     fileContent.value = ''
@@ -123,15 +158,38 @@ watch(() => props.visible, (visible) => {
 })
 
 async function loadLogFiles() {
+  const seq = ++loadSeq
+  const taskId = props.taskId
+  if (!taskId) return
   loading.value = true
   try {
-    const res = await taskApi.logFiles(props.taskId!)
+    const res = await taskApi.logFiles(taskId)
+    if (seq !== loadSeq) return
     logFiles.value = res || []
+    // 删除单个文件重新拉取后，剔除已不存在的勾选键，保留其余勾选
+    const validKeys = new Set(logFiles.value.map(getFileKey))
+    checkedFileKeys.value = checkedFileKeys.value.filter(key => validKeys.has(key))
   } catch {
-    ElMessage.error('加载日志文件列表失败')
+    if (seq === loadSeq) ElMessage.error('加载日志文件列表失败')
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
+}
+
+function toggleFileCheck(file: any, checked: boolean) {
+  const key = getFileKey(file)
+  if (!key) return
+  if (checked) {
+    if (!checkedFileKeySet.value.has(key)) {
+      checkedFileKeys.value = [...checkedFileKeys.value, key]
+    }
+  } else {
+    checkedFileKeys.value = checkedFileKeys.value.filter(item => item !== key)
+  }
+}
+
+function toggleCheckAll(val: string | number | boolean) {
+  checkedFileKeys.value = Boolean(val) ? logFiles.value.map(getFileKey).filter(Boolean) : []
 }
 
 async function viewFile(file: any) {
@@ -193,10 +251,36 @@ async function downloadArchive(params?: { start?: string; end?: string }) {
   }
 }
 
-// 主体 =「全部」。超上限时就地拦下，不发请求——后端也会 400，但等一个来回才告诉用户太迟了。
+// 按勾选打包下载（issue #202）：下载后保留勾选，方便用户继续切换格式或后续核对。
+async function downloadSelectedArchive(format: 'zip' | 'text' = 'zip') {
+  const taskId = props.taskId
+  if (!taskId || archiveDownloading.value || checkedCount.value === 0) return
+  if (checkedOverLimit.value) {
+    ElMessage.warning(archiveLimitHint.value)
+    return
+  }
+
+  const paths = checkedFiles.value.map(getFileKey).filter(Boolean)
+  if (paths.length === 0) return
+
+  archiveDownloading.value = true
+  try {
+    startRawLogDownload(await taskApi.createLogArchiveSelectionTicket(taskId, paths, format))
+  } catch (err) {
+    ElMessage.error(extractError(err, '打包下载日志文件失败'))
+  } finally {
+    archiveDownloading.value = false
+  }
+}
+
+// 主体：有勾选时打包已选，未勾选时打包全部。超上限就地拦下，不发请求——后端也会 400，但等一个来回太迟了。
 // 之所以不是把主体禁掉：EP 的 split-button 主体与箭头共用同一个 disabled，
-// 一禁就把「最近 7 天 / 30 天」这两条出路一起禁了，那才是真的没救。
-function downloadWholeArchive() {
+// 一禁就把「今天 / 最近 7 天 / 30 天」这些出路一起禁了，那才是真的没救。
+function downloadPrimaryArchive() {
+  if (checkedCount.value > 0) {
+    void downloadSelectedArchive('zip')
+    return
+  }
   if (archiveOverLimit.value) {
     ElMessage.warning(archiveLimitHint.value)
     return
@@ -205,7 +289,16 @@ function downloadWholeArchive() {
 }
 
 function onArchiveCommand(key: string) {
-  void downloadArchive(recentDaysParams(key === 'last30' ? 30 : 7))
+  if (key === 'selected-text') {
+    void downloadSelectedArchive('text')
+    return
+  }
+  if (key === 'clear') {
+    checkedFileKeys.value = []
+    return
+  }
+  const days = key === 'today' ? 1 : key === 'last30' ? 30 : 7
+  void downloadArchive(recentDaysParams(days))
 }
 
 // 「最近 N 天」含今天，与 utils/datetime.ts 的 DATE_RANGE_SHORTCUTS 口径一致。
@@ -213,7 +306,7 @@ function onArchiveCommand(key: string) {
 // 少了它结束日当天的日志会被整天漏掉。
 function recentDaysParams(days: number) {
   const end = new Date()
-  const start = new Date(Date.now() - (days - 1) * 24 * 60 * 60 * 1000)
+  const start = new Date(end.getTime() - (days - 1) * 24 * 60 * 60 * 1000)
   const range = toDateRangeParams([start, end])
   return { start: range.start_time, end: range.end_time }
 }
@@ -225,6 +318,7 @@ async function deleteFile(file: any) {
     await ElMessageBox.confirm(`确定删除日志文件 "${filename}"？`, '确认删除', { type: 'warning' })
     await taskApi.deleteLogFile(props.taskId!, filename, file.path)
     ElMessage.success('删除成功')
+    checkedFileKeys.value = checkedFileKeys.value.filter(key => key !== fileKey)
     loadLogFiles()
     if (selectedFile.value === fileKey) {
       selectedFile.value = null
@@ -259,18 +353,30 @@ function handleClose() {
   >
     <div class="log-files-browser">
       <div class="file-list-pane">
-        <!-- 列表上方常驻一条汇总 + 打包入口：先让用户知道要下多大，再决定下不下 -->
+        <!-- 列表上方常驻全选 + 汇总 + 打包入口：先让用户知道要下多大，再决定下不下 -->
         <div class="file-list-header">
-          <span class="file-list-summary">共 {{ logFiles.length }} 个文件 · 合计 {{ formatBytes(totalBytes) }}</span>
+          <div class="file-list-select">
+            <el-checkbox
+              v-if="logFiles.length > 0"
+              :model-value="allChecked"
+              :indeterminate="someChecked"
+              size="small"
+              @change="toggleCheckAll"
+            >全选</el-checkbox>
+            <span class="file-list-summary">
+              <template v-if="checkedCount > 0">已选 {{ checkedCount }} / {{ logFiles.length }} · {{ formatBytes(checkedTotalBytes) }}</template>
+              <template v-else>共 {{ logFiles.length }} 个 · {{ formatBytes(totalBytes) }}</template>
+            </span>
+          </div>
           <el-tooltip :content="archiveLimitHint" :disabled="!archiveLimitHint" placement="top">
             <span>
               <DdSplitButton
-                label="打包下载"
+                :label="archiveButtonLabel"
                 type="primary"
                 size="small"
                 :items="archiveItems"
                 :disabled="logFiles.length === 0 || archiveDownloading"
-                @click="downloadWholeArchive"
+                @click="downloadPrimaryArchive"
                 @command="onArchiveCommand"
               />
             </span>
@@ -287,6 +393,13 @@ function handleClose() {
             @click="viewFile(file)"
           >
             <div class="file-info">
+              <!-- 所有可查看日志的角色（含 viewer）都能勾选下载；阻止冒泡以免勾选时误切右侧预览 -->
+              <el-checkbox
+                :model-value="checkedFileKeySet.has(getFileKey(file))"
+                size="small"
+                @click.stop
+                @change="(val: string | number | boolean) => toggleFileCheck(file, Boolean(val))"
+              />
               <el-icon><Document /></el-icon>
               <span class="file-name" :title="file.filename">{{ file.filename }}</span>
             </div>
@@ -345,9 +458,9 @@ function handleClose() {
   min-height: 0;
 }
 
-// 左侧改成「汇总 + 打包入口」与列表上下叠的一列，宽度沿用原来 .file-list 的 340px
+// 左侧改成「全选 + 汇总 + 打包入口」与列表上下叠的一列；加了复选框后由 340px 略扩至 380px，保住文件名可读宽度
 .file-list-pane {
-  width: 340px;
+  width: 380px;
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
@@ -361,6 +474,18 @@ function handleClose() {
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+.file-list-select {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+
+  :deep(.el-checkbox) {
+    height: auto;
+    margin-right: 0;
+  }
 }
 
 .file-list-summary {
@@ -409,6 +534,11 @@ function handleClose() {
   gap: 8px;
   flex: 1;
   min-width: 0;
+
+  :deep(.el-checkbox) {
+    height: auto;
+    margin-right: 0;
+  }
 }
 
 .file-name {
@@ -479,10 +609,10 @@ function handleClose() {
   color: var(--dd-text-3);
 }
 
-// 中窄屏收窄左侧文件列表栏宽至 240px，给右侧日志正文留足可读宽度
+// 中窄屏收窄左侧文件列表栏宽至 280px，给右侧日志正文留足可读宽度
 @media (max-width: 960px) {
   .file-list-pane {
-    width: 240px;
+    width: 280px;
   }
 }
 

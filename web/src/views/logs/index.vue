@@ -5,7 +5,7 @@ import { logApi } from '@/api/log'
 import { taskApi } from '@/api/task'
 import { useAuthStore } from '@/stores/auth'
 import { useBadgesStore } from '@/stores/badges'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage, ElMessageBox, type TableInstance } from 'element-plus'
 import { openAuthorizedEventStream, type EventStreamConnection } from '@/utils/sse'
 import { usePageActivity } from '@/composables/usePageActivity'
 import { useResponsive } from '@/composables/useResponsive'
@@ -74,6 +74,11 @@ const showFileBrowser = ref(false)
 const currentTaskId = ref<number>(0)
 const logFiles = ref<any[]>([])
 const logFilesLoading = ref(false)
+const logFilesTableRef = ref<TableInstance>()
+const selectedLogFileKeys = ref<string[]>([])
+const selectedLogFileKeySet = computed(() => new Set(selectedLogFileKeys.value))
+let logFilesLoadSeq = 0
+let syncingLogFilesTable = false
 const showFileContent = ref(false)
 // 日志文件内容弹窗里的正文。它自己不滚：这个弹窗的 body 不是 flex 容器，正文按内容撑高，
 // 真正滚动的是它的父元素 .el-dialog__body（全局样式给了 overflow:auto）
@@ -89,21 +94,52 @@ const archiveDownloading = ref(false)
 // 两边必须同时改：前端偏小会挡掉本来能下的包，偏大则等后端 400 才告诉用户，白跑一个来回。
 const MAX_ARCHIVE_FILES = 2000
 const MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
+function getLogFileKey(file: any) {
+  return file?.path || file?.filename || ''
+}
+
 // 列表本来就带 size，总量直接在前端算，不用为了一行汇总再问后端要一次
 const logFilesTotalBytes = computed(() => logFiles.value.reduce((sum, file) => sum + (Number(file?.size) || 0), 0))
+const selectedLogFiles = computed(() => logFiles.value.filter((file: any) => selectedLogFileKeySet.value.has(getLogFileKey(file))))
+const selectedLogFilesCount = computed(() => selectedLogFiles.value.length)
+const selectedLogFilesTotalBytes = computed(() => selectedLogFiles.value.reduce((sum, file) => sum + (Number(file?.size) || 0), 0))
+const allLogFilesSelected = computed(() => logFiles.value.length > 0 && selectedLogFilesCount.value === logFiles.value.length)
+const someLogFilesSelected = computed(() => selectedLogFilesCount.value > 0 && !allLogFilesSelected.value)
 const logFilesOverArchiveLimit = computed(
   () => logFiles.value.length > MAX_ARCHIVE_FILES || logFilesTotalBytes.value > MAX_ARCHIVE_BYTES
 )
+const selectedLogFilesOverArchiveLimit = computed(
+  () => selectedLogFilesCount.value > MAX_ARCHIVE_FILES || selectedLogFilesTotalBytes.value > MAX_ARCHIVE_BYTES
+)
 const logFilesArchiveHint = computed(() => {
-  if (!logFilesOverArchiveLimit.value) return ''
   // 上限那一半必须由 MAX_ARCHIVE_BYTES 现算：写死「512.0 MB」的话，以后调常量这行会静默变成谎话
   // （纯文案，没有任何测试守着，只能靠和常量绑死来保证不撒谎）
-  return `共 ${logFiles.value.length} 个文件 / ${formatFileSize(logFilesTotalBytes.value)}，超过打包上限（最多 ${MAX_ARCHIVE_FILES} 个文件 / ${formatFileSize(MAX_ARCHIVE_BYTES)}），请改用「最近 7 天」或「最近 30 天」`
+  if (selectedLogFilesCount.value > 0) {
+    if (!selectedLogFilesOverArchiveLimit.value) return ''
+    return `已选 ${selectedLogFilesCount.value} 个文件 / ${formatFileSize(selectedLogFilesTotalBytes.value)}，超过打包上限（最多 ${MAX_ARCHIVE_FILES} 个文件 / ${formatFileSize(MAX_ARCHIVE_BYTES)}），请减少勾选数量或改用「下载今天全部」「下载最近 7 天」`
+  }
+  if (!logFilesOverArchiveLimit.value) return ''
+  return `共 ${logFiles.value.length} 个文件 / ${formatFileSize(logFilesTotalBytes.value)}，超过打包上限（最多 ${MAX_ARCHIVE_FILES} 个文件 / ${formatFileSize(MAX_ARCHIVE_BYTES)}），请减少范围或勾选部分文件后下载`
 })
-const logFilesArchiveItems = computed<SplitButtonItem[]>(() => [
-  { key: 'last7', label: '最近 7 天', disabled: archiveDownloading.value },
-  { key: 'last30', label: '最近 30 天', disabled: archiveDownloading.value },
-])
+const logFilesArchiveLabel = computed(() => (
+  selectedLogFilesCount.value > 0 ? `打包已选 (${selectedLogFilesCount.value})` : '打包下载'
+))
+const logFilesArchiveItems = computed<SplitButtonItem[]>(() => {
+  if (selectedLogFilesCount.value > 0) {
+    return [
+      { key: 'selected-text', label: '合并为一个文本文件', disabled: archiveDownloading.value },
+      { key: 'today', label: '下载今天全部', divided: true, disabled: archiveDownloading.value },
+      { key: 'last7', label: '下载最近 7 天', disabled: archiveDownloading.value },
+      { key: 'last30', label: '下载最近 30 天', disabled: archiveDownloading.value },
+      { key: 'clear', label: '取消全选', divided: true },
+    ]
+  }
+  return [
+    { key: 'today', label: '今天', disabled: archiveDownloading.value },
+    { key: 'last7', label: '最近 7 天', disabled: archiveDownloading.value },
+    { key: 'last30', label: '最近 30 天', disabled: archiveDownloading.value },
+  ]
+})
 const hasRunningLogs = computed(() => logs.value.some(l => l.status === 2))
 const routeTaskId = ref<number | null>(null)
 const pendingOpenTaskLog = ref(false)
@@ -691,18 +727,76 @@ function toggleAutoRefresh() {
   }
 }
 
+watch(showFileBrowser, (visible) => {
+  if (!visible) {
+    logFilesLoadSeq++
+    selectedLogFileKeys.value = []
+    logFilesTableRef.value?.clearSelection()
+  }
+})
+
+// 弹窗打开期间在移动端卡片与桌面端表格之间切换时，把已勾选状态同步回新挂载的 el-table
+watch(isMobile, async (mobile) => {
+  if (mobile || !showFileBrowser.value || selectedLogFileKeys.value.length === 0) return
+  const want = new Set(selectedLogFileKeys.value)
+  await nextTick()
+  const table = logFilesTableRef.value
+  if (!table) return
+  syncingLogFilesTable = true
+  try {
+    table.clearSelection()
+    for (const row of logFiles.value) {
+      if (want.has(getLogFileKey(row))) {
+        table.toggleRowSelection(row, true)
+      }
+    }
+  } finally {
+    syncingLogFilesTable = false
+  }
+})
+
+function handleLogFilesSelectionChange(rows: any[]) {
+  if (syncingLogFilesTable || isMobile.value || !showFileBrowser.value) return
+  selectedLogFileKeys.value = rows.map(getLogFileKey).filter(Boolean)
+}
+
+function toggleLogFileCheck(file: any, checked: boolean) {
+  const key = getLogFileKey(file)
+  if (!key) return
+  if (checked) {
+    if (!selectedLogFileKeySet.value.has(key)) {
+      selectedLogFileKeys.value = [...selectedLogFileKeys.value, key]
+    }
+  } else {
+    selectedLogFileKeys.value = selectedLogFileKeys.value.filter(item => item !== key)
+  }
+}
+
+function toggleAllLogFiles(val: string | number | boolean) {
+  selectedLogFileKeys.value = Boolean(val) ? logFiles.value.map(getLogFileKey).filter(Boolean) : []
+}
+
+function clearLogFileSelection() {
+  selectedLogFileKeys.value = []
+  logFilesTableRef.value?.clearSelection()
+}
+
 async function browseLogFiles(log: any) {
+  const seq = ++logFilesLoadSeq
   currentTaskId.value = log.task_id
   logFiles.value = []
+  selectedLogFileKeys.value = []
+  logFilesTableRef.value?.clearSelection()
   showFileBrowser.value = true
   logFilesLoading.value = true
   try {
     const res = await taskApi.logFiles(log.task_id)
+    if (seq !== logFilesLoadSeq) return
     logFiles.value = res || []
   } catch (err) {
-    ElMessage.error(extractError(err, '获取日志文件列表失败'))
+    if (seq === logFilesLoadSeq) ElMessage.error(extractError(err, '获取日志文件列表失败'))
   } finally {
-    logFilesLoading.value = false
+    if (seq === logFilesLoadSeq) logFilesLoading.value = false
   }
 }
 
@@ -769,10 +863,35 @@ async function downloadLogFilesArchive(params?: { start?: string; end?: string }
   }
 }
 
-// 主体 =「全部」。超上限就地拦下，不发请求——后端也会 400，但等一个来回才告诉用户太迟了。
+// 按勾选打包下载（issue #202）：下载后保留勾选，方便用户继续切换格式或后续核对。
+async function downloadSelectedLogFilesArchive(format: 'zip' | 'text' = 'zip') {
+  if (!currentTaskId.value || archiveDownloading.value || selectedLogFilesCount.value === 0) return
+  if (selectedLogFilesOverArchiveLimit.value) {
+    ElMessage.warning(logFilesArchiveHint.value)
+    return
+  }
+
+  const paths = selectedLogFiles.value.map(getLogFileKey).filter(Boolean)
+  if (paths.length === 0) return
+
+  archiveDownloading.value = true
+  try {
+    startRawLogDownload(await taskApi.createLogArchiveSelectionTicket(currentTaskId.value, paths, format))
+  } catch (err) {
+    ElMessage.error(extractError(err, '打包下载日志文件失败'))
+  } finally {
+    archiveDownloading.value = false
+  }
+}
+
+// 主体：有勾选时打包已选，未勾选时打包全部。超上限就地拦下，不发请求——后端也会 400，但等一个来回太迟了。
 // 之所以不是把主体禁掉：EP 的 split-button 主体与箭头共用同一个 disabled，
-// 一禁就把「最近 7 天 / 30 天」这两条出路一起禁了。
-function downloadWholeLogFilesArchive() {
+// 一禁就把「今天 / 最近 7 天 / 30 天」这些出路一起禁了。
+function downloadPrimaryLogFilesArchive() {
+  if (selectedLogFilesCount.value > 0) {
+    void downloadSelectedLogFilesArchive('zip')
+    return
+  }
   if (logFilesOverArchiveLimit.value) {
     ElMessage.warning(logFilesArchiveHint.value)
     return
@@ -781,7 +900,16 @@ function downloadWholeLogFilesArchive() {
 }
 
 function onLogFilesArchiveCommand(key: string) {
-  void downloadLogFilesArchive(recentArchiveDaysParams(key === 'last30' ? 30 : 7))
+  if (key === 'selected-text') {
+    void downloadSelectedLogFilesArchive('text')
+    return
+  }
+  if (key === 'clear') {
+    clearLogFileSelection()
+    return
+  }
+  const days = key === 'today' ? 1 : key === 'last30' ? 30 : 7
+  void downloadLogFilesArchive(recentArchiveDaysParams(days))
 }
 
 // 「最近 N 天」含今天，与 DATE_RANGE_SHORTCUTS 口径一致。
@@ -789,7 +917,7 @@ function onLogFilesArchiveCommand(key: string) {
 // 少了它结束日当天的日志会被整天漏掉。
 function recentArchiveDaysParams(days: number) {
   const end = new Date()
-  const start = new Date(Date.now() - (days - 1) * 24 * 60 * 60 * 1000)
+  const start = new Date(end.getTime() - (days - 1) * 24 * 60 * 60 * 1000)
   const range = toDateRangeParams([start, end])
   return { start: range.start_time, end: range.end_time }
 }
@@ -807,7 +935,9 @@ async function deleteLogFile(file: any) {
   try {
     await taskApi.deleteLogFile(currentTaskId.value, file.filename, file.path)
     ElMessage.success('已删除')
-    logFiles.value = logFiles.value.filter((f: any) => (f.path || f.filename) !== (file.path || file.filename))
+    const deletedKey = getLogFileKey(file)
+    logFiles.value = logFiles.value.filter((f: any) => getLogFileKey(f) !== deletedKey)
+    selectedLogFileKeys.value = selectedLogFileKeys.value.filter(key => key !== deletedKey)
   } catch (err) {
     ElMessage.error(extractError(err, '删除失败'))
   }
@@ -1227,19 +1357,31 @@ onBeforeUnmount(() => {
       :fullscreen="dialogFullscreen"
       class="log-files-dialog"
     >
-      <!-- 表格上方常驻一条汇总 + 打包入口：先让用户知道要下多大，再决定下不下。
+      <!-- 表格上方常驻汇总 + 打包入口（移动端补全选框，桌面端复用表格表头复选框）：
            与 tasks/components/LogFileBrowser.vue 的同一处保持一致 -->
       <div class="log-files-header">
-        <span class="log-files-summary">共 {{ logFiles.length }} 个文件 · 合计 {{ formatFileSize(logFilesTotalBytes) }}</span>
+        <div class="log-files-select">
+          <el-checkbox
+            v-if="isMobile && logFiles.length > 0"
+            :model-value="allLogFilesSelected"
+            :indeterminate="someLogFilesSelected"
+            size="small"
+            @change="toggleAllLogFiles"
+          >全选</el-checkbox>
+          <span class="log-files-summary">
+            <template v-if="selectedLogFilesCount > 0">已选 {{ selectedLogFilesCount }} / {{ logFiles.length }} 个文件 · 合计 {{ formatFileSize(selectedLogFilesTotalBytes) }}</template>
+            <template v-else>共 {{ logFiles.length }} 个文件 · 合计 {{ formatFileSize(logFilesTotalBytes) }}</template>
+          </span>
+        </div>
         <el-tooltip :content="logFilesArchiveHint" :disabled="!logFilesArchiveHint" placement="top">
           <span>
             <DdSplitButton
-              label="打包下载"
+              :label="logFilesArchiveLabel"
               type="primary"
               size="small"
               :items="logFilesArchiveItems"
               :disabled="logFiles.length === 0 || archiveDownloading"
-              @click="downloadWholeLogFilesArchive"
+              @click="downloadPrimaryLogFilesArchive"
               @command="onLogFilesArchiveCommand"
             />
           </span>
@@ -1250,10 +1392,17 @@ onBeforeUnmount(() => {
       <div v-if="isMobile" class="log-files-mobile-list" v-loading="logFilesLoading">
         <div
           v-for="row in logFiles"
-          :key="row.path || row.filename"
+          :key="getLogFileKey(row)"
           class="log-file-mobile-card"
         >
-          <div class="log-file-mobile-card__name" :title="row.filename">{{ row.filename }}</div>
+          <div class="log-file-mobile-card__head">
+            <el-checkbox
+              :model-value="selectedLogFileKeySet.has(getLogFileKey(row))"
+              size="small"
+              @change="(val: string | number | boolean) => toggleLogFileCheck(row, Boolean(val))"
+            />
+            <div class="log-file-mobile-card__name" :title="row.filename">{{ row.filename }}</div>
+          </div>
           <div class="log-file-mobile-card__meta">
             <span>{{ formatFileSize(row.size) }}</span>
             <span>{{ formatDateTime(row.created_at) }}</span>
@@ -1273,7 +1422,17 @@ onBeforeUnmount(() => {
         <el-empty v-if="!logFilesLoading && logFiles.length === 0" description="暂无日志文件" />
       </div>
       <template v-else>
-        <el-table :data="logFiles" v-loading="logFilesLoading" max-height="420px" size="small">
+        <el-table
+          ref="logFilesTableRef"
+          :data="logFiles"
+          :row-key="getLogFileKey"
+          v-loading="logFilesLoading"
+          max-height="420px"
+          size="small"
+          @selection-change="handleLogFilesSelectionChange"
+        >
+          <!-- 所有可查看日志的角色（含 viewer）都能勾选下载 -->
+          <el-table-column type="selection" width="42" />
           <el-table-column prop="filename" label="文件名" min-width="220" show-overflow-tooltip />
           <el-table-column label="大小" width="110">
             <template #default="{ row }">{{ formatFileSize(row.size) }}</template>
@@ -2017,6 +2176,17 @@ html[data-dd-motion="rich"] .detail-status-item--live::before {
   flex-shrink: 0;
 }
 
+.log-files-select {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+
+  :deep(.el-checkbox) {
+    height: auto;
+    margin-right: 0;
+  }
+}
+
 .log-files-summary {
   font-size: 12px;
   color: var(--el-text-color-secondary);
@@ -2048,6 +2218,17 @@ html[data-dd-motion="rich"] .detail-status-item--live::before {
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+.log-file-mobile-card__head {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+
+  :deep(.el-checkbox) {
+    height: auto;
+    margin-top: 2px;
+  }
 }
 
 .log-file-mobile-card__name {

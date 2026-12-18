@@ -29,6 +29,8 @@ func (h *TaskHandler) RegisterRoutes(r *gin.RouterGroup) {
 		tasks.GET("/:id/live-logs", middleware.RequireRole("viewer"), h.LiveLogs)
 		tasks.GET("/:id/log-files", middleware.RequireRole("viewer"), h.LogFiles)
 		tasks.GET("/:id/log-files/archive-ticket", middleware.RequireRole("viewer"), h.LogArchiveDownloadTicket)
+		// 按勾选文件路径换票（issue #202）：走 POST 避免最多 2000 个含中文任务名的路径把 URL 撑爆 nginx 8KB 上限。
+		tasks.POST("/:id/log-files/archive-ticket", middleware.RequireRole("viewer"), h.CreateLogArchiveSelectionTicket)
 		tasks.GET("/:id/log-files/:filename", middleware.RequireRole("viewer"), h.LogFileContent)
 		tasks.GET("/:id/log-files/:filename/download", middleware.RequireRole("viewer"), h.DownloadLogFile)
 		tasks.GET("/:id/log-files/:filename/raw-ticket", middleware.RequireRole("viewer"), h.RawLogFileDownloadTicket)

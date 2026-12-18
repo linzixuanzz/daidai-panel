@@ -311,6 +311,13 @@ export const taskApi = {
     return request.get(`/tasks/${id}/log-files/archive-ticket`, { params }) as Promise<RawLogDownloadTicket & { file_count: number }>
   },
 
+  // 按勾选的文件路径换取打包下载票据（issue #202）。
+  // 走 POST 而不是 GET 查询串：最多可勾选 2000 个文件，含中文任务名的相对路径拼进 URL 会撞 nginx 8KB 上限。
+  // format: 'zip'（默认）保留 task_<id>[_名字]/ 目录层级；'text' 按修改时间升序合并为一个 .txt（方便发给 AI）。
+  createLogArchiveSelectionTicket(id: number, paths: string[], format: 'zip' | 'text' = 'zip') {
+    return request.post(`/tasks/${id}/log-files/archive-ticket`, { paths, format }) as Promise<RawLogDownloadTicket & { file_count: number }>
+  },
+
   stats(id: number, days?: number) {
     return request.get(`/tasks/${id}/stats`, { params: { days } }) as Promise<any>
   },

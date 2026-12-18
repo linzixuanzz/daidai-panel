@@ -3,9 +3,11 @@ package handler_test
 import (
 	"archive/zip"
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -393,5 +395,312 @@ func TestLogArchiveDownloadTicketReturnsNotFoundWithoutLogFiles(t *testing.T) {
 	}
 	if !strings.Contains(rec.Body.String(), "暂无日志文件") {
 		t.Fatalf("unexpected body: %s", rec.Body.String())
+	}
+}
+
+func requestSelectionTicket(t *testing.T, engine http.Handler, token, endpoint string, body any) map[string]interface{} {
+	t.Helper()
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatalf("marshal request body: %v", err)
+	}
+	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	rec := httptest.NewRecorder()
+	engine.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 from %s, got %d, body=%s", endpoint, rec.Code, rec.Body.String())
+	}
+	var payload map[string]interface{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode ticket response: %v, body=%s", err, rec.Body.String())
+	}
+	return payload
+}
+
+// 勾选打包（issue #202）：只打包选中的文件、按修改时间升序、去重（纯文件名与相对路径指向同一文件）、
+// 且绝不混入未勾选文件、其它任务文件或路径穿越目标。
+func TestLogArchiveSelectionPacksOnlySelectedFiles(t *testing.T) {
+	testutil.SetupTestEnv(t)
+
+	engine := newProtectedRouter()
+	user := testutil.MustCreateUser(t, "archive-sel-viewer", "viewer")
+	token := testutil.MustCreateAccessToken(t, user.Username, user.Role)
+
+	task := mustCreateRawLogTask(t, "京东签到")
+	other := mustCreateRawLogTask(t, "别人的任务")
+
+	firstPath := fmt.Sprintf("task_%d/2026-12-15-08-00-00.log", task.ID)
+	secondPath := fmt.Sprintf("task_%d/2026-12-16-08-00-00.log", task.ID)
+	skippedPath := fmt.Sprintf("task_%d/2026-12-16-09-00-00.log", task.ID)
+	otherPath := fmt.Sprintf("task_%d/secret.log", other.ID)
+
+	firstFull := writeRawLogFile(t, firstPath, "第一条日志\n")
+	secondFull := writeRawLogFile(t, secondPath, rawLogFixture)
+	writeRawLogFile(t, skippedPath, "不应该被打包\n")
+	writeRawLogFile(t, otherPath, "其他任务机密\n")
+
+	t1 := time.Now().Add(-2 * time.Hour).Truncate(time.Second)
+	t2 := time.Now().Add(-1 * time.Hour).Truncate(time.Second)
+	_ = os.Chtimes(firstFull, t1, t1)
+	_ = os.Chtimes(secondFull, t2, t2)
+
+	// 故意倒序传入、混入重复项（纯文件名 + 相对路径）、空串、其它任务路径与穿越路径。
+	payload := requestSelectionTicket(t, engine, token,
+		fmt.Sprintf("/api/v1/tasks/%d/log-files/archive-ticket", task.ID),
+		map[string]any{
+			"paths": []string{
+				"  ",
+				secondPath,
+				"2026-12-15-08-00-00.log",
+				firstPath,
+				otherPath,
+				"../secret.log",
+				fmt.Sprintf("task_%d/missing.log", task.ID),
+			},
+		})
+
+	if got, want := payload["file_count"], float64(2); got != want {
+		t.Fatalf("expected file_count %v, got %#v", want, got)
+	}
+	wantSize := len("第一条日志\n") + len(rawLogFixture)
+	if got, want := payload["size"], float64(wantSize); got != want {
+		t.Fatalf("expected size %v, got %#v", want, got)
+	}
+	downloadURL, _ := payload["url"].(string)
+	if !strings.Contains(downloadURL, "selection=") || !strings.Contains(downloadURL, "ticket=") {
+		t.Fatalf("expected selection and ticket in download url, got %q", downloadURL)
+	}
+
+	rec := performRequest(engine, http.MethodGet, downloadURL, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d, body=%s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Content-Type"); got != "application/zip" {
+		t.Fatalf("expected application/zip, got %q", got)
+	}
+
+	body := rec.Body.Bytes()
+	reader, err := zip.NewReader(bytes.NewReader(body), int64(len(body)))
+	if err != nil {
+		t.Fatalf("read zip: %v", err)
+	}
+	if len(reader.File) != 2 {
+		t.Fatalf("expected 2 entries, got %d", len(reader.File))
+	}
+	// 必须按修改时间升序排列。
+	if reader.File[0].Name != firstPath || reader.File[1].Name != secondPath {
+		t.Fatalf("unexpected order: %q, %q", reader.File[0].Name, reader.File[1].Name)
+	}
+
+	rc, err := reader.File[1].Open()
+	if err != nil {
+		t.Fatalf("open second entry: %v", err)
+	}
+	gotSecond, _ := io.ReadAll(rc)
+	rc.Close()
+	if !bytes.Equal(gotSecond, []byte(rawLogFixture)) {
+		t.Fatalf("expected exact raw bytes, got %q", string(gotSecond))
+	}
+}
+
+func TestLogArchiveSelectionSupportsTextFormat(t *testing.T) {
+	testutil.SetupTestEnv(t)
+
+	engine := newProtectedRouter()
+	user := testutil.MustCreateUser(t, "archive-text-viewer", "viewer")
+	token := testutil.MustCreateAccessToken(t, user.Username, user.Role)
+
+	task := mustCreateRawLogTask(t, "合并测试")
+	olderPath := fmt.Sprintf("task_%d/01.log", task.ID)
+	newerPath := fmt.Sprintf("task_%d/02.log", task.ID)
+	olderFull := writeRawLogFile(t, olderPath, "第一份没有换行")
+	newerFull := writeRawLogFile(t, newerPath, "第二份带换行\n")
+
+	t1 := time.Date(2026, 12, 16, 8, 0, 0, 0, time.Local)
+	t2 := time.Date(2026, 12, 16, 9, 0, 0, 0, time.Local)
+	_ = os.Chtimes(olderFull, t1, t1)
+	_ = os.Chtimes(newerFull, t2, t2)
+
+	payload := requestSelectionTicket(t, engine, token,
+		fmt.Sprintf("/api/v1/tasks/%d/log-files/archive-ticket", task.ID),
+		map[string]any{
+			"paths":  []string{newerPath, olderPath},
+			"format": "text",
+		})
+
+	filename, _ := payload["filename"].(string)
+	if !strings.HasSuffix(filename, ".txt") {
+		t.Fatalf("expected .txt filename, got %q", filename)
+	}
+	downloadURL, _ := payload["url"].(string)
+
+	rec := performRequest(engine, http.MethodGet, downloadURL, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d, body=%s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Content-Type"); got != "text/plain; charset=utf-8" {
+		t.Fatalf("expected text/plain; charset=utf-8, got %q", got)
+	}
+
+	got := rec.Body.String()
+	want := fmt.Sprintf("===== %s · 2026-12-16 08:00:00 =====\n第一份没有换行\n\n===== %s · 2026-12-16 09:00:00 =====\n第二份带换行\n",
+		olderPath, newerPath)
+	if got != want {
+		t.Fatalf("unexpected merged text:\ngot:\n%q\nwant:\n%q", got, want)
+	}
+}
+
+func TestLogArchiveSelectionTicketSecurityAndValidation(t *testing.T) {
+	testutil.SetupTestEnv(t)
+
+	engine := newProtectedRouter()
+	user := testutil.MustCreateUser(t, "archive-sec-viewer", "viewer")
+	token := testutil.MustCreateAccessToken(t, user.Username, user.Role)
+
+	task := mustCreateRawLogTask(t, "安全校验")
+	other := mustCreateRawLogTask(t, "另一任务")
+	p1 := fmt.Sprintf("task_%d/a.log", task.ID)
+	otherP := fmt.Sprintf("task_%d/b.log", other.ID)
+	writeRawLogFile(t, p1, "ok\n")
+	writeRawLogFile(t, otherP, "other\n")
+
+	endpoint := fmt.Sprintf("/api/v1/tasks/%d/log-files/archive-ticket", task.ID)
+
+	// 未登录 401
+	rec := performJSONRequest(engine, http.MethodPost, endpoint, `{"paths":["a.log"]}`, nil, "")
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without auth, got %d", rec.Code)
+	}
+
+	authHeader := map[string]string{"Authorization": "Bearer " + token}
+
+	// 坏请求矩阵
+	for name, body := range map[string]string{
+		"invalid json":   `{bad`,
+		"null body":      `null`,
+		"empty paths":    `{"paths":[]}`,
+		"blank paths":    `{"paths":[" ",""]}`,
+		"invalid format": `{"paths":["a.log"],"format":"tar"}`,
+	} {
+		rec := performJSONRequest(engine, http.MethodPost, endpoint, body, authHeader, "")
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s: expected 400, got %d, body=%s", name, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 超过 2000 个去重路径直接 400
+	tooMany := make([]string, 2001)
+	for i := range tooMany {
+		tooMany[i] = fmt.Sprintf("task_%d/f-%04d.log", task.ID, i)
+	}
+	tooManyRaw, _ := json.Marshal(map[string]any{"paths": tooMany})
+	rec = performJSONRequest(engine, http.MethodPost, endpoint, string(tooManyRaw), authHeader, "")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for >2000 paths, got %d, body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 只有其它任务 / 穿越 / 非 .log / 不存在的路径 → 404，不泄露其它任务文件是否存在
+	nonLogPath := fmt.Sprintf("task_%d/secret.txt", task.ID)
+	writeRawLogFile(t, nonLogPath, "not a log\n")
+	rec = performJSONRequest(engine, http.MethodPost, endpoint,
+		fmt.Sprintf(`{"paths":[%q,%q,"../etc/passwd","nope.log"]}`, otherP, nonLogPath), authHeader, "")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 when no valid file selected, got %d, body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 无效任务 ID → 400
+	rec = performJSONRequest(engine, http.MethodPost, "/api/v1/tasks/abc/log-files/archive-ticket",
+		`{"paths":["a.log"]}`, authHeader, "")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid taskID, got %d, body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 合法勾选票据
+	payload := requestSelectionTicket(t, engine, token, endpoint, map[string]any{"paths": []string{p1}})
+	downloadURL, _ := payload["url"].(string)
+
+	// 跨任务挪用 401
+	swappedTask := strings.Replace(downloadURL, fmt.Sprintf("/tasks/%d/", task.ID), fmt.Sprintf("/tasks/%d/", other.ID), 1)
+	if rec := performRequest(engine, http.MethodGet, swappedTask, nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 swapping taskID, got %d", rec.Code)
+	}
+
+	// 篡改 selection 401
+	parsed, _ := url.Parse(downloadURL)
+	q := parsed.Query()
+	q.Set("selection", "00000000000000000000000000000000")
+	parsed.RawQuery = q.Encode()
+	if rec := performRequest(engine, http.MethodGet, parsed.String(), nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 tampering selection, got %d", rec.Code)
+	}
+
+	// 同时带 start/end → 400
+	if rec := performRequest(engine, http.MethodGet, downloadURL+"&start="+url.QueryEscape("2026-01-01T00:00:00Z"), nil); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 mixing selection and start, got %d, body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 去掉 selection 企图当成整目录票据 → 401
+	parsed, _ = url.Parse(downloadURL)
+	q = parsed.Query()
+	q.Del("selection")
+	parsed.RawQuery = q.Encode()
+	if rec := performRequest(engine, http.MethodGet, parsed.String(), nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 stripping selection param, got %d", rec.Code)
+	}
+
+	// 整目录 GET 票据不能用来带 selection → 401
+	wholePayload := requestRawTicket(t, engine, token, endpoint)
+	wholeURL, _ := wholePayload["url"].(string)
+	if rec := performRequest(engine, http.MethodGet, wholeURL+"&selection=abc", nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 adding selection to whole-archive ticket, got %d", rec.Code)
+	}
+}
+
+func TestLogArchiveSelectionSkipsDeletedFileAndReusesTicket(t *testing.T) {
+	testutil.SetupTestEnv(t)
+
+	engine := newProtectedRouter()
+	user := testutil.MustCreateUser(t, "archive-reuse-viewer", "viewer")
+	token := testutil.MustCreateAccessToken(t, user.Username, user.Role)
+
+	task := mustCreateRawLogTask(t, "重放测试")
+	p1 := fmt.Sprintf("task_%d/1.log", task.ID)
+	p2 := fmt.Sprintf("task_%d/2.log", task.ID)
+	full1 := writeRawLogFile(t, p1, "one\n")
+	writeRawLogFile(t, p2, "two\n")
+
+	payload := requestSelectionTicket(t, engine, token,
+		fmt.Sprintf("/api/v1/tasks/%d/log-files/archive-ticket", task.ID),
+		map[string]any{"paths": []string{p1, p2}})
+	downloadURL, _ := payload["url"].(string)
+
+	// 第一次下载：2 个文件
+	rec := performRequest(engine, http.MethodGet, downloadURL, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("first download expected 200, got %d", rec.Code)
+	}
+	reader, err := zip.NewReader(bytes.NewReader(rec.Body.Bytes()), int64(rec.Body.Len()))
+	if err != nil || len(reader.File) != 2 {
+		t.Fatalf("expected 2 entries on first download, got err=%v len=%d", err, len(reader.File))
+	}
+
+	// 删掉第一个文件后，用同一张有效票据重试：跳过已删文件，仍返回有效 zip
+	if err := os.Remove(full1); err != nil {
+		t.Fatalf("remove first file: %v", err)
+	}
+	rec = performRequest(engine, http.MethodGet, downloadURL, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("second download expected 200, got %d, body=%s", rec.Code, rec.Body.String())
+	}
+	reader, err = zip.NewReader(bytes.NewReader(rec.Body.Bytes()), int64(rec.Body.Len()))
+	if err != nil || len(reader.File) != 1 || reader.File[0].Name != p2 {
+		t.Fatalf("expected only %q on second download, got err=%v len=%d", p2, err, len(reader.File))
 	}
 }

@@ -2,6 +2,9 @@ package handler
 
 import (
 	"archive/zip"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -10,8 +13,10 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"daidai-panel/config"
@@ -42,7 +47,105 @@ const (
 	// 2000 个文件刚好压着这个量级，512MB 未压缩总量则覆盖了绝大多数真实场景。
 	maxArchiveFiles = 2000
 	maxArchiveBytes = 512 << 20
+
+	// 勾选打包（issue #202）的请求体与内存快照保护线：
+	// 2000 个含中文任务名的相对路径 JSON 约 400KB，1MB 留足余量；
+	// 勾选快照只活 120 秒（与 rawLogTicketTTL 同寿命），面板是单进程 SQLite，
+	// 用有界内存表兜住，避免把 2000 个路径塞进 GET 查询串撞 nginx 默认 8KB 上限。
+	maxArchiveTicketBodyBytes = 1 << 20
+	maxArchiveSelections      = 128
+	archiveSelectionTTLGrace  = 5 * time.Second
 )
+
+type taskLogArchiveTicketRequest struct {
+	Paths  []string `json:"paths"`
+	Format string   `json:"format"`
+}
+
+type taskLogArchiveSelection struct {
+	taskID    uint
+	paths     []string
+	format    string
+	createdAt time.Time
+	expiresAt time.Time
+}
+
+var (
+	taskLogArchiveSelectionMu sync.Mutex
+	taskLogArchiveSelections  = make(map[string]taskLogArchiveSelection)
+)
+
+func saveTaskLogArchiveSelection(taskID uint, paths []string, format string, now time.Time) (string, error) {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	id := hex.EncodeToString(raw[:])
+
+	copied := make([]string, len(paths))
+	copy(copied, paths)
+
+	taskLogArchiveSelectionMu.Lock()
+	defer taskLogArchiveSelectionMu.Unlock()
+
+	for key, rec := range taskLogArchiveSelections {
+		if now.After(rec.expiresAt) {
+			delete(taskLogArchiveSelections, key)
+		}
+	}
+	// 仍满时淘汰最早创建的一条，保证内存占用严格有界。
+	for len(taskLogArchiveSelections) >= maxArchiveSelections {
+		oldestKey := ""
+		var oldestTime time.Time
+		for key, rec := range taskLogArchiveSelections {
+			if oldestKey == "" || rec.createdAt.Before(oldestTime) {
+				oldestKey = key
+				oldestTime = rec.createdAt
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(taskLogArchiveSelections, oldestKey)
+	}
+
+	taskLogArchiveSelections[id] = taskLogArchiveSelection{
+		taskID:    taskID,
+		paths:     copied,
+		format:    format,
+		createdAt: now,
+		// 比 dlticket 多留几秒宽限，避免 Unix 秒截断导致票据还有效但快照先被清掉；
+		// 真正的 120 秒过期仍由 verifyRawLogTicket 负责裁决。
+		expiresAt: now.Add(rawLogTicketTTL + archiveSelectionTTLGrace),
+	}
+	return id, nil
+}
+
+func deleteTaskLogArchiveSelection(id string) {
+	taskLogArchiveSelectionMu.Lock()
+	delete(taskLogArchiveSelections, id)
+	taskLogArchiveSelectionMu.Unlock()
+}
+
+func loadTaskLogArchiveSelection(id string, taskID uint, now time.Time) (taskLogArchiveSelection, bool) {
+	taskLogArchiveSelectionMu.Lock()
+	defer taskLogArchiveSelectionMu.Unlock()
+
+	for key, rec := range taskLogArchiveSelections {
+		if now.After(rec.expiresAt) {
+			delete(taskLogArchiveSelections, key)
+		}
+	}
+	// 不在首次读取时删除，保持与 dlticket 一致的「120 秒内可重试」语义（浏览器/下载器重试不报错）。
+	rec, ok := taskLogArchiveSelections[id]
+	if !ok || rec.taskID != taskID || now.After(rec.expiresAt) {
+		return taskLogArchiveSelection{}, false
+	}
+	copied := make([]string, len(rec.paths))
+	copy(copied, rec.paths)
+	rec.paths = copied
+	return rec, true
+}
 
 // archiveEntry 描述一个已经通过路径校验、确认存在的待打包日志文件。
 type archiveEntry struct {
@@ -93,6 +196,103 @@ func (h *TaskHandler) LogArchiveDownloadTicket(c *gin.Context) {
 }
 
 // ---------------------------------------------------------------------------
+// 按勾选签票：POST /tasks/:id/log-files/archive-ticket
+// ---------------------------------------------------------------------------
+
+// CreateLogArchiveSelectionTicket 为单个任务中勾选的若干日志文件签发打包下载票据（issue #202）。
+// 支持 zip（默认）与 text（按修改时间升序合并为一个 .txt，方便直接发给 AI 分析）。
+func (h *TaskHandler) CreateLogArchiveSelectionTicket(c *gin.Context) {
+	taskID, err := strconv.ParseUint(c.Param("id"), 10, 32)
+	if err != nil {
+		response.BadRequest(c, "无效的任务ID")
+		return
+	}
+
+	if c.Request.Body == nil {
+		response.BadRequest(c, "请求参数错误")
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(c.Request.Body, maxArchiveTicketBodyBytes+1))
+	if err != nil {
+		response.BadRequest(c, "请求参数错误")
+		return
+	}
+	if len(body) > maxArchiveTicketBodyBytes {
+		response.BadRequest(c, "请求体过大，请减少勾选数量后分批下载")
+		return
+	}
+
+	var req taskLogArchiveTicketRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		response.BadRequest(c, "请求参数错误")
+		return
+	}
+
+	format := strings.TrimSpace(req.Format)
+	if format == "" {
+		format = batchLogArchiveFormatZip
+	}
+	if format != batchLogArchiveFormatZip && format != batchLogArchiveFormatText {
+		response.BadRequest(c, "不支持的下载格式，只能是 zip 或 text")
+		return
+	}
+
+	rawPaths := make([]string, 0, len(req.Paths))
+	seenRaw := make(map[string]bool, len(req.Paths))
+	for _, item := range req.Paths {
+		trimmed := strings.TrimSpace(item)
+		if trimmed == "" || seenRaw[trimmed] {
+			continue
+		}
+		seenRaw[trimmed] = true
+		rawPaths = append(rawPaths, trimmed)
+		if len(rawPaths) > maxArchiveFiles {
+			response.BadRequest(c, fmt.Sprintf(
+				"本次共选择超过 %d 个文件（上限 %d 个文件 / %s），请减少勾选数量后分批下载",
+				maxArchiveFiles, maxArchiveFiles, humanizeArchiveBytes(maxArchiveBytes)))
+			return
+		}
+	}
+	if len(rawPaths) == 0 {
+		response.BadRequest(c, "请选择要下载的日志文件")
+		return
+	}
+
+	entries, totalBytes, ok := resolveSelectedTaskLogArchive(c, uint(taskID), rawPaths)
+	if !ok {
+		return
+	}
+
+	canonicalPaths := make([]string, len(entries))
+	for i, entry := range entries {
+		canonicalPaths[i] = entry.relPath
+	}
+	selectionID, err := saveTaskLogArchiveSelection(uint(taskID), canonicalPaths, format, time.Now())
+	if err != nil {
+		response.InternalError(c, "签发下载票据失败")
+		return
+	}
+
+	ext := "zip"
+	if format == batchLogArchiveFormatText {
+		ext = "txt"
+	}
+	extra := url.Values{}
+	extra.Set("selection", selectionID)
+	target := &rawLogTarget{
+		downloadName: taskLogArchiveDownloadNameWithExt(uint(taskID), ext),
+		// size 是未压缩总字节（text 格式不含每个文件的标题行），只用于体积提示。
+		size: totalBytes,
+	}
+	issueRawLogTicket(c, taskLogArchiveSelectionResource(taskID, selectionID), target, extra, gin.H{
+		"file_count": len(entries),
+	})
+	if c.Writer.Status() >= http.StatusBadRequest {
+		deleteTaskLogArchiveSelection(selectionID)
+	}
+}
+
+// ---------------------------------------------------------------------------
 // 下载：GET /tasks/:id/log-files/archive
 // ---------------------------------------------------------------------------
 
@@ -105,16 +305,48 @@ func (h *TaskHandler) DownloadLogArchive(c *gin.Context) {
 		return
 	}
 
-	// 先验票再碰磁盘：资源标识里带的是请求里原样的 start/end，
-	// 改动其中任何一个参数都换不到同一张票，扩大下载范围的尝试在这里就被挡掉。
-	if !verifyRawLogTicket(c, taskLogArchiveResource(taskID, c.Query("start"), c.Query("end"))) {
-		return
+	var (
+		entries []archiveEntry
+		format  = batchLogArchiveFormatZip
+		ok      bool
+	)
+
+	if selectionID := strings.TrimSpace(c.Query("selection")); selectionID != "" {
+		// 先验票再碰内存表与磁盘，避免未授权调用方探测 selection 是否存在或跨任务挪用。
+		if !verifyRawLogTicket(c, taskLogArchiveSelectionResource(taskID, selectionID)) {
+			return
+		}
+		if c.Query("start") != "" || c.Query("end") != "" {
+			response.BadRequest(c, "不能同时指定勾选清单与时间范围")
+			return
+		}
+		rec, exists := loadTaskLogArchiveSelection(selectionID, uint(taskID), time.Now())
+		if !exists {
+			response.Unauthorized(c, "下载票据已过期，请重新发起下载")
+			return
+		}
+		entries, _, ok = resolveSelectedTaskLogArchive(c, uint(taskID), rec.paths)
+		if !ok {
+			return
+		}
+		format = rec.format
+	} else {
+		// 先验票再碰磁盘：资源标识里带的是请求里原样的 start/end，
+		// 改动其中任何一个参数都换不到同一张票，扩大下载范围的尝试在这里就被挡掉。
+		if !verifyRawLogTicket(c, taskLogArchiveResource(taskID, c.Query("start"), c.Query("end"))) {
+			return
+		}
+
+		// 票据 120 秒内可以重放，这期间日志清理可能已经删掉一批文件，
+		// 所以收集 + 上限校验要完整重跑一遍，不能沿用签票时的结果。
+		entries, _, ok = resolveTaskLogArchive(c, uint(taskID))
+		if !ok {
+			return
+		}
 	}
 
-	// 票据 120 秒内可以重放，这期间日志清理可能已经删掉一批文件，
-	// 所以收集 + 上限校验要完整重跑一遍，不能沿用签票时的结果。
-	entries, _, ok := resolveTaskLogArchive(c, uint(taskID))
-	if !ok {
+	if format == batchLogArchiveFormatText {
+		streamTaskLogArchiveText(c, uint(taskID), entries)
 		return
 	}
 
@@ -211,6 +443,56 @@ func writeArchiveEntry(zw *zip.Writer, entry archiveEntry) error {
 	return err
 }
 
+// streamTaskLogArchiveText 把选中的任务日志文件按顺序合并成一个纯文本流吐给浏览器，
+// 每份文件前加一行标题（含相对路径与修改时间），方便整份发给 AI 分析。
+// 写出策略与 log_batch_archive.go 的 text 分支保持一致：32KB 流式拷贝、缺末尾换行时补齐、
+// 单个文件在打开前被清理或读取失败时写入占位说明而不中止整份文本。
+func streamTaskLogArchiveText(c *gin.Context, taskID uint, entries []archiveEntry) {
+	c.Header("Content-Type", "text/plain; charset=utf-8")
+	c.Header("X-Content-Type-Options", "nosniff")
+	c.Header("Cache-Control", "no-store")
+	c.Header("Content-Disposition", attachmentContentDisposition(taskLogArchiveDownloadNameWithExt(taskID, "txt")))
+	c.Status(http.StatusOK)
+
+	for i, entry := range entries {
+		if i > 0 {
+			if _, err := io.WriteString(c.Writer, "\n"); err != nil {
+				return
+			}
+		}
+		header := fmt.Sprintf("===== %s · %s =====\n",
+			entry.relPath, entry.modTime.Local().Format("2006-01-02 15:04:05"))
+		if _, err := io.WriteString(c.Writer, header); err != nil {
+			return
+		}
+
+		body := &lastByteWriter{w: c.Writer}
+		file, err := os.Open(entry.absPath)
+		if err != nil {
+			placeholder := "（日志文件已被清理）\n"
+			if !errors.Is(err, fs.ErrNotExist) {
+				log.Printf("合并任务 %d 的日志文件 %s 时读取失败: %v", taskID, entry.relPath, err)
+				placeholder = "（日志文件读取失败）\n"
+			}
+			if _, err := io.WriteString(body, placeholder); err != nil {
+				return
+			}
+		} else {
+			_, err = io.Copy(body, file)
+			file.Close()
+			if err != nil {
+				log.Printf("合并任务 %d 的日志文件 %s 时写出失败，中止本次下载: %v", taskID, entry.relPath, err)
+				return
+			}
+		}
+		if body.n > 0 && body.last != '\n' {
+			if _, err := io.WriteString(c.Writer, "\n"); err != nil {
+				return
+			}
+		}
+	}
+}
+
 // ---------------------------------------------------------------------------
 // 资源标识
 // ---------------------------------------------------------------------------
@@ -219,6 +501,11 @@ func writeArchiveEntry(zw *zip.Writer, entry archiveEntry) error {
 // 这样下载接口可以在碰磁盘之前先验签。
 func taskLogArchiveResource(taskID uint64, start, end string) string {
 	return fmt.Sprintf("task-log-archive:%d:%s:%s", taskID, start, end)
+}
+
+// taskLogArchiveSelectionResource 用独立前缀与普通范围票据隔离，防止两类票据互换。
+func taskLogArchiveSelectionResource(taskID uint64, selectionID string) string {
+	return fmt.Sprintf("task-log-archive-selection:%d:%s", taskID, selectionID)
 }
 
 // ---------------------------------------------------------------------------
@@ -243,6 +530,75 @@ func resolveTaskLogArchive(c *gin.Context, taskID uint) ([]archiveEntry, int64, 
 		return nil, 0, false
 	}
 
+	return entries, totalBytes, true
+}
+
+// resolveSelectedTaskLogArchive 按用户勾选的相对路径（或无歧义的纯文件名）收集待打包文件。
+// 严格以 service.ListLogFiles(taskID, logDir) 为白名单，既保证「下载到的 = 列表里看到的」，
+// 也一次性挡住路径穿越、其它任务目录与非 .log 文件；不存在的条目直接跳过，全部失效时返回 404。
+// 结果按修改时间与路径升序排列，与勾选顺序无关，方便合并文本按时间阅读。
+func resolveSelectedTaskLogArchive(c *gin.Context, taskID uint, requested []string) ([]archiveEntry, int64, bool) {
+	logDir := config.C.Data.LogDir
+	listed := service.ListLogFiles(taskID, logDir)
+	allowed := make(map[string]service.LogFileInfo, len(listed))
+	for _, file := range listed {
+		allowed[file.Path] = file
+	}
+
+	entries := make([]archiveEntry, 0, len(requested))
+	seenCanonical := make(map[string]bool, len(requested))
+	var totalBytes int64
+
+	for _, raw := range requested {
+		info, ok := allowed[raw]
+		if !ok {
+			resolved, err := service.ResolveTaskLogPath(taskID, raw, logDir)
+			if err != nil {
+				continue
+			}
+			info, ok = allowed[resolved]
+			if !ok {
+				continue
+			}
+		}
+		if seenCanonical[info.Path] {
+			continue
+		}
+		seenCanonical[info.Path] = true
+
+		modTime, modErr := time.Parse(time.RFC3339, info.CreatedAt)
+		if modErr != nil {
+			modTime = time.Now()
+		}
+		absPath, size, err := statRawLogFileWithinLogDir(info.Path)
+		if err != nil {
+			continue
+		}
+		entries = append(entries, archiveEntry{
+			relPath: info.Path,
+			absPath: absPath,
+			modTime: modTime,
+		})
+		totalBytes += size
+	}
+
+	if len(entries) == 0 {
+		response.NotFound(c, "所选日志文件不存在或已被清理")
+		return nil, 0, false
+	}
+	if len(entries) > maxArchiveFiles || totalBytes > maxArchiveBytes {
+		response.BadRequest(c, fmt.Sprintf(
+			"本次共选择 %d 个文件 / %s，超过打包上限（最多 %d 个文件 / %s），请减少勾选数量后分批下载",
+			len(entries), humanizeArchiveBytes(totalBytes), maxArchiveFiles, humanizeArchiveBytes(maxArchiveBytes)))
+		return nil, 0, false
+	}
+
+	sort.Slice(entries, func(i, j int) bool {
+		if !entries[i].modTime.Equal(entries[j].modTime) {
+			return entries[i].modTime.Before(entries[j].modTime)
+		}
+		return entries[i].relPath < entries[j].relPath
+	})
 	return entries, totalBytes, true
 }
 
@@ -304,6 +660,10 @@ func collectTaskLogArchiveEntries(taskID uint, startRaw, endRaw string) ([]archi
 // taskLogArchiveDownloadName 生成 `<任务名>-logs-<YYYYMMDD>.zip`。
 // 中文任务名原样保留，由 attachmentContentDisposition 的 filename*=UTF-8'' 负责传输。
 func taskLogArchiveDownloadName(taskID uint) string {
+	return taskLogArchiveDownloadNameWithExt(taskID, "zip")
+}
+
+func taskLogArchiveDownloadNameWithExt(taskID uint, ext string) string {
 	name := ""
 	var task model.Task
 	if err := database.DB.First(&task, taskID).Error; err == nil {
@@ -312,7 +672,7 @@ func taskLogArchiveDownloadName(taskID uint) string {
 	if name == "" {
 		name = fmt.Sprintf("task_%d", taskID)
 	}
-	return sanitizeDownloadFilename(fmt.Sprintf("%s-logs-%s.zip", name, time.Now().Format("20060102")))
+	return sanitizeDownloadFilename(fmt.Sprintf("%s-logs-%s.%s", name, time.Now().Format("20060102"), ext))
 }
 
 func humanizeArchiveBytes(bytes int64) string {
