@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
 import { taskApi } from '@/api/task'
-import { readListPreference } from '@/utils/listPreferences'
+import { ensureListPreferencesLoaded, readListPreference, type LogFontSize } from '@/utils/listPreferences'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useAuthStore } from '@/stores/auth'
 import { useResponsive } from '@/composables/useResponsive'
@@ -36,6 +36,9 @@ const checkedFileKeys = ref<string[]>([])
 const checkedFileKeySet = computed(() => new Set(checkedFileKeys.value))
 const fileContent = ref('')
 const contentLoading = ref(false)
+// #203：日志文件预览跟随已保存的日志字号偏好
+const logFontSize = ref<LogFontSize>(readListPreference('log_font_size'))
+const logFontSizeClass = computed(() => `log-font-${logFontSize.value}`)
 // 右侧正文 <pre>，它自己就是滚动容器（.content-text 的 overflow-y:auto）
 const contentTextRef = ref<HTMLElement>()
 // 正在换取下载票据的文件 key，避免连点重复请求
@@ -146,6 +149,10 @@ const renderedFileHtml = computed(() => {
 watch(() => [props.visible, props.taskId] as const, ([visible, taskId]) => {
   checkedFileKeys.value = []
   if (visible && taskId) {
+    logFontSize.value = readListPreference('log_font_size')
+    void ensureListPreferencesLoaded().then(() => {
+      logFontSize.value = readListPreference('log_font_size')
+    })
     selectedFile.value = null
     fileContent.value = ''
     void loadLogFiles()
@@ -434,7 +441,13 @@ function handleClose() {
           <el-icon :size="48" color="var(--dd-text-3)"><Document /></el-icon>
           <span>选择文件查看内容</span>
         </div>
-        <pre v-else ref="contentTextRef" class="content-text dd-log-surface" v-html="renderedFileHtml || '(空文件)'"></pre>
+        <pre
+          v-else
+          ref="contentTextRef"
+          class="content-text dd-log-surface"
+          :class="logFontSizeClass"
+          v-html="renderedFileHtml || '(空文件)'"
+        ></pre>
       </div>
     </div>
     <!-- 移动端全屏时关闭入口放右下角（v3.3.1，issue #143 F2）：右上角 × 离拇指最远，iOS 上还曾被顶栏整块盖住。
@@ -591,7 +604,7 @@ function handleClose() {
   padding: 12px;
   overflow-y: auto;
   font-family: var(--dd-font-mono);
-  font-size: 13px;
+  font-size: 13.5px;
   line-height: 1.6;
   white-space: pre-wrap;
   word-break: break-all;
@@ -601,6 +614,18 @@ function handleClose() {
   // 圆角模式下四角会出现两条相距 1px 的同心圆弧，看起来像边框在拐角处凭空变粗一倍。
   // 圆角交给 .file-content 一层去表达 + overflow:hidden 去裁即可。
   border-radius: 0;
+
+  &.log-font-sm {
+    font-size: 12px;
+  }
+
+  &.log-font-md {
+    font-size: 13.5px;
+  }
+
+  &.log-font-lg {
+    font-size: 15px;
+  }
 }
 
 .empty-hint {
@@ -633,6 +658,10 @@ function handleClose() {
 
   .file-list {
     max-height: 220px;
+  }
+
+  .content-text.log-font-md {
+    font-size: 12.5px;
   }
 }
 </style>

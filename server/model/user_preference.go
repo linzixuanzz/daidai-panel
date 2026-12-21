@@ -26,7 +26,7 @@ type UserPreference struct {
 	// 允许为空串：表示这个用户从没改过任何开关，读的时候整体回落默认值。
 	Editor string `gorm:"type:text;not null;default:''" json:"editor"`
 	// 列表页 / 日志查看等界面偏好 JSON（issue #143：任务 / 环境变量页每页条数、视图栏显隐跟随账户；
-	// #147：打开已结束的日志时是否定位到底部），
+	// #147：打开已结束的日志时是否定位到底部；#203：日志默认字号 sm / md / lg），
 	// 形状见 server/handler/user_preference.go 的 listPreferences。
 	// 与 Editor 不同，这一组是**稀疏存储**：只装用户显式设过的键，服务端不维护默认值。
 	// 空串 = 一个键都没存过；老库由 database.EnsureColumns 补列，存量行落 ''，升级后行为不变。

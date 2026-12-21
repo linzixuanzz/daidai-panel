@@ -197,19 +197,23 @@ type listPreferences struct {
 	TasksViewGroupsHidden *bool   `json:"tasks_view_groups_hidden,omitempty"`
 	// #147：打开【已结束】的日志时是否直接定位到底部，面板网页与 APP 共用这一个键。
 	// 没存过时服务端不下发，各端按自己的现状处理（网页停在顶部，与 v3.2.8 / #133 起一致）。
-	// 运行中的日志一律自动跟随，与它无关。
+	// 运行中的日志一律自动跟随最新输出，与它无关。
 	LogOpenAtBottom *bool `json:"log_open_at_bottom,omitempty"`
+	// #203：日志查看器默认字号（sm / md / lg），刷新页面和换浏览器后保持用户上次选择。
+	// 没存过时服务端不下发，前端回落默认 md。
+	LogFontSize *string `json:"log_font_size,omitempty"`
 }
 
 // List 列的长度兜底，口径同 editorPreferenceMaxBytes。
-// 现在白名单里只有 5 个键，编码后撑死一百来字节，这条上限实际碰不到；
+// 现在白名单里只有 6 个键，编码后撑死一百来字节，这条上限实际碰不到；
 // 留着是为了将来加键时仍有一道「挡住异常大值」的闸，而不是依赖白名单永远这么短。
 const listPreferenceMaxBytes = 4 * 1024
 
-// 各键的合法取值。与前端 TASKS_PAGE_SIZE_OPTIONS / ENVS_PAGE_SIZE_OPTIONS 逐项对齐。
+// 各键的合法取值。与前端 TASKS_PAGE_SIZE_OPTIONS / ENVS_PAGE_SIZE_OPTIONS / LOG_FONT_SIZE_OPTIONS 逐项对齐。
 var (
 	listTasksPageSizeValues = []int{10, 20, 50, 100}
 	listEnvsPageSizeValues  = []string{"20", "50", "100", "all"}
+	listLogFontSizeValues   = []string{"sm", "md", "lg"}
 )
 
 func listValueAllowed[T comparable](allowed []T, value T) bool {
@@ -226,7 +230,7 @@ func listValueAllowed[T comparable](allowed []T, value T) bool {
 func (p listPreferences) empty() bool {
 	return p.TasksPageSize == nil && p.EnvsPageSize == nil &&
 		p.TasksViewAllHidden == nil && p.TasksViewGroupsHidden == nil &&
-		p.LogOpenAtBottom == nil
+		p.LogOpenAtBottom == nil && p.LogFontSize == nil
 }
 
 // validateListPreferencesPatch 逐键校验 PUT 入参里的 list 组，返回给用户看的报错文案；全部合法时返回空串。
@@ -238,6 +242,9 @@ func validateListPreferencesPatch(patch *listPreferences) string {
 	}
 	if patch.EnvsPageSize != nil && !listValueAllowed(listEnvsPageSizeValues, *patch.EnvsPageSize) {
 		return "envs_page_size 取值需为 20、50、100 或 all"
+	}
+	if patch.LogFontSize != nil && !listValueAllowed(listLogFontSizeValues, *patch.LogFontSize) {
+		return "log_font_size 取值需为 sm、md 或 lg"
 	}
 	return ""
 }
@@ -258,6 +265,9 @@ func mergeListPreferences(base listPreferences, patch *listPreferences) listPref
 	}
 	if patch.LogOpenAtBottom != nil {
 		base.LogOpenAtBottom = patch.LogOpenAtBottom
+	}
+	if patch.LogFontSize != nil {
+		base.LogFontSize = patch.LogFontSize
 	}
 	return base
 }
@@ -307,6 +317,10 @@ func decodeListPreferences(raw string) listPreferences {
 	result.TasksViewAllHidden = decodeListKey[bool](object, "tasks_view_all_hidden")
 	result.TasksViewGroupsHidden = decodeListKey[bool](object, "tasks_view_groups_hidden")
 	result.LogOpenAtBottom = decodeListKey[bool](object, "log_open_at_bottom")
+	if value := decodeListKey[string](object, "log_font_size"); value != nil &&
+		listValueAllowed(listLogFontSizeValues, *value) {
+		result.LogFontSize = value
+	}
 	return result
 }
 

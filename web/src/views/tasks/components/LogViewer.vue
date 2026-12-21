@@ -16,7 +16,12 @@ import { taskApi } from '@/api/task'
 import { openAuthorizedEventStream, type EventStreamConnection } from '@/utils/sse'
 import { useResponsive } from '@/composables/useResponsive'
 import { useLogAutoFollow } from '@/composables/useLogAutoFollow'
-import { readListPreference } from '@/utils/listPreferences'
+import {
+  ensureListPreferencesLoaded,
+  readListPreference,
+  setListPreference,
+  type LogFontSize,
+} from '@/utils/listPreferences'
 import { createTerminalLineBuffer, TERMINAL_RENDER_CHUNK_SIZE } from '@/utils/ansi'
 
 const props = defineProps<{
@@ -68,7 +73,8 @@ const logContainerRef = ref<HTMLElement>()
 const follow = useLogAutoFollow(logContainerRef)
 // 供模板读取的跟随态（顶层 ref 在模板里会自动解包）
 const isFollowing = follow.following
-const fontSize = ref<'sm' | 'md' | 'lg'>('md')
+// #203：默认字号从个人偏好同步初始化，避免刷新或重新打开弹窗后恢复成默认 md
+const fontSize = ref<LogFontSize>(readListPreference('log_font_size'))
 const wrap = ref(true)
 // 渲染窗口封顶：默认只渲染最后 5000 行，避免超长日志把 DOM 撑到几十万节点，
 // 让每次滚动/布局都变慢。用户可以点顶部提示展开完整日志。
@@ -234,6 +240,11 @@ function expandRenderWindow() {
 
 watch(() => props.visible, (visible) => {
   if (visible && props.taskId) {
+    // 每次打开弹窗同步一次最新字号偏好（可能在个人设置页或执行日志页刚调过）
+    fontSize.value = readListPreference('log_font_size')
+    void ensureListPreferencesLoaded().then(() => {
+      fontSize.value = readListPreference('log_font_size')
+    })
     if (props.mode === 'latest') {
       void loadLatestOnly()
     } else {
@@ -938,6 +949,8 @@ function cycleFontSize() {
   if (fontSize.value === 'sm') fontSize.value = 'md'
   else if (fontSize.value === 'md') fontSize.value = 'lg'
   else fontSize.value = 'sm'
+  // #203：每次切换立即写入本机缓存并同步到账户偏好，刷新页面或换浏览器仍保持当前字号
+  setListPreference('log_font_size', fontSize.value)
   // 字号变化会改变内容总高度，跟随中要重新贴底（原实现漏了这一步）
   follow.onContentChange()
 }
@@ -996,6 +1009,10 @@ function handleDownload() {
 
 onMounted(() => {
   document.addEventListener('visibilitychange', handleVisibilityChange)
+  // 若通过运行中浮窗首次打开且尚未拉过账户偏好，拉回后对齐一次字号（已拉过则复用缓存 Promise）
+  void ensureListPreferencesLoaded().then(() => {
+    fontSize.value = readListPreference('log_font_size')
+  })
 })
 
 onUnmounted(() => {
@@ -1076,7 +1093,7 @@ function handleClose() {
         </div>
 
         <div class="viewer-hero-actions">
-          <el-tooltip content="切换字号" placement="bottom">
+          <el-tooltip content="切换字号（自动保存）" placement="bottom">
             <button class="tool-btn" @click="cycleFontSize" aria-label="切换字号">
               <el-icon :size="15"><Operation /></el-icon>
               <span class="tool-btn-label">{{ fontSize.toUpperCase() }}</span>

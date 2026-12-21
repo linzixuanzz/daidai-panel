@@ -31,6 +31,8 @@ import { authApi } from '@/api/auth'
  *    直接写 localStorage，用户的改动就只留在本机，下次加载时被服务端旧值静默改回去 —— 不报错、构建全绿。
  */
 
+export type LogFontSize = 'sm' | 'md' | 'lg'
+
 export interface ListPreferences {
   /** 定时任务页每页条数 */
   tasks_page_size: 10 | 20 | 50 | 100
@@ -42,6 +44,8 @@ export interface ListPreferences {
   tasks_view_groups_hidden: boolean
   /** 打开【已结束】的日志时是否定位到底部（#147）；运行中的日志始终自动跟随，不看它 */
   log_open_at_bottom: boolean
+  /** 日志查看器默认字号（#203），刷新页面和换浏览器后保持 */
+  log_font_size: LogFontSize
 }
 
 type ListPreferenceKey = keyof ListPreferences
@@ -57,10 +61,14 @@ export const TASKS_PAGE_SIZE_OPTIONS: readonly ListPreferences['tasks_page_size'
 /** 环境变量页每页条数的可选值。白名单同上，与服务端逐项对应。 */
 export const ENVS_PAGE_SIZE_OPTIONS: readonly ListPreferences['envs_page_size'][] = ['20', '50', '100', 'all']
 
+/** 日志查看器字号的可选值（#203）。白名单同上，与服务端逐项对应。 */
+export const LOG_FONT_SIZE_OPTIONS: readonly LogFontSize[] = ['sm', 'md', 'lg']
+
 /**
  * 默认值与改造前三个页面各自的回落值逐字相同（20 条 / '20' / 都显示），
  * 老用户升级后、服务端拉回来之前的第一眼观感不变。服务端不存默认值，只有这一份。
  * log_open_at_bottom 默认 false：保持 v3.2.8（#133）起「打开已结束的日志停在顶部」的行为。
+ * log_font_size 默认 'md'：保持日志弹窗原有的默认字号。
  * APP 在账户没设过这个键时按它自己的现状（底部）处理，两端默认值不同是刻意的，别来「对齐」。
  */
 export const LIST_PREFERENCES_DEFAULTS: Readonly<ListPreferences> = Object.freeze({
@@ -68,7 +76,8 @@ export const LIST_PREFERENCES_DEFAULTS: Readonly<ListPreferences> = Object.freez
   envs_page_size: '20',
   tasks_view_all_hidden: false,
   tasks_view_groups_hidden: false,
-  log_open_at_bottom: false
+  log_open_at_bottom: false,
+  log_font_size: 'md'
 })
 
 /** 全部键，顺序无意义。供遍历与演示站 mock 的白名单校验使用。 */
@@ -77,23 +86,25 @@ export const LIST_PREFERENCE_KEYS: readonly ListPreferenceKey[] = [
   'envs_page_size',
   'tasks_view_all_hidden',
   'tasks_view_groups_hidden',
-  'log_open_at_bottom'
+  'log_open_at_bottom',
+  'log_font_size'
 ]
 
 /**
  * 前 4 个 localStorage 键与取值格式都沿用改造前各页面的老写法（条数存字符串，开关存 '1' / '0'）：
  *   - 老值天然就是上行迁移的数据源，不需要另做一次搬家；
  *   - 回退到 v3.3.0 时老版本照样读得懂。
- * log_open_at_bottom 是新键，取值格式同其它开关。
+ * log_open_at_bottom 是新键，取值格式同其它开关；log_font_size 存 'sm' / 'md' / 'lg'。
  * 🔴 它【绝不能】复用 v3.2.8 前的 dd:tasks:log_follow：LogViewer 每次 setup 都会删那个老键，复用了等于每开一次日志就丢一次设置。
- * 🔴 这五个键名只允许出现在本文件（见文件头的验收口径）。
+ * 🔴 这六个键名只允许出现在本文件（见文件头的验收口径）。
  */
 const STORAGE_KEYS: Record<ListPreferenceKey, string> = {
   tasks_page_size: 'dd:tasks:page_size',
   envs_page_size: 'daidai-env-page-size',
   tasks_view_all_hidden: 'dd:tasks:view_all_hidden',
   tasks_view_groups_hidden: 'dd:tasks:view_groups_hidden',
-  log_open_at_bottom: 'dd:log:open_at_bottom'
+  log_open_at_bottom: 'dd:log:open_at_bottom',
+  log_font_size: 'dd:log:font_size'
 }
 
 /**
@@ -153,6 +164,9 @@ function parseWire(key: ListPreferenceKey, raw: unknown): ListPreferenceValue | 
   if (key === 'envs_page_size') {
     return ENVS_PAGE_SIZE_OPTIONS.find((option) => option === raw)
   }
+  if (key === 'log_font_size') {
+    return LOG_FONT_SIZE_OPTIONS.find((option) => option === raw)
+  }
   return typeof raw === 'boolean' ? raw : undefined
 }
 
@@ -168,7 +182,7 @@ function parseStored(key: ListPreferenceKey, raw: string | null): ListPreference
     // 老代码就是 Number(raw) 再比白名单，口径保持一致；空串会得到 0，不在白名单里
     return parseWire(key, Number(raw))
   }
-  if (key === 'envs_page_size') {
+  if (key === 'envs_page_size' || key === 'log_font_size') {
     return parseWire(key, raw)
   }
   // 开关：老代码只写 '1' / '0'（新键 log_open_at_bottom 沿用同一格式）。

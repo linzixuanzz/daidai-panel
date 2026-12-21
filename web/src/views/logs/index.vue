@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted, onBeforeUnmount, onActivated, computed, nextTick, watch, type Ref } from 'vue'
+import { ref, onMounted, onBeforeUnmount, onActivated, onDeactivated, computed, nextTick, watch, type Ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { logApi } from '@/api/log'
 import { taskApi } from '@/api/task'
@@ -10,14 +10,14 @@ import { openAuthorizedEventStream, type EventStreamConnection } from '@/utils/s
 import { usePageActivity } from '@/composables/usePageActivity'
 import { useResponsive } from '@/composables/useResponsive'
 import { useLogAutoFollow } from '@/composables/useLogAutoFollow'
-import { ensureListPreferencesLoaded, readListPreference } from '@/utils/listPreferences'
+import { ensureListPreferencesLoaded, readListPreference, setListPreference, type LogFontSize } from '@/utils/listPreferences'
 import { extractError } from '@/utils/error'
 import { canOperate } from '@/utils/roles'
 import { formatDuration } from '@/utils/duration'
 import { formatDateTime, toDateRangeParams } from '@/utils/datetime'
 import { scrollListToTop } from '@/utils/scrollToTop'
 // 移动端纯图标按钮走 el-button 的 :icon prop，要拿到组件对象本身，所以显式局部引入（不依赖 main.ts 的全局注册）
-import { Close, Delete, Download, Refresh } from '@element-plus/icons-vue'
+import { Close, Delete, Download, Operation, Refresh } from '@element-plus/icons-vue'
 import DdDateRangePicker from '@/components/ui/DdDateRangePicker.vue'
 import DdMoreMenu from '@/components/ui/DdMoreMenu.vue'
 import DdSplitButton from '@/components/ui/DdSplitButton.vue'
@@ -44,6 +44,9 @@ const dateRange = ref<[Date, Date] | null>(null)
 const loading = ref(false)
 const detailVisible = ref(false)
 const detailLog = ref<any>(null)
+// #203：执行日志详情与日志文件预览复用已保存的日志字号偏好，切换后立即持久化
+const logFontSize = ref<LogFontSize>(readListPreference('log_font_size'))
+const logFontSizeClass = computed(() => `log-font-${logFontSize.value}`)
 const selectedIds = ref<number[]>([])
 const selectedIdSet = computed(() => new Set(selectedIds.value))
 const autoRefresh = ref(true)
@@ -235,9 +238,19 @@ function expandDetailWindow() {
 }
 
 let mounted = false
+let activateRefreshTimer: ReturnType<typeof setTimeout> | null = null
 
-async function loadLogs() {
-  loading.value = true
+function clearActivateRefreshTimer() {
+  if (activateRefreshTimer) {
+    clearTimeout(activateRefreshTimer)
+    activateRefreshTimer = null
+  }
+}
+
+async function loadLogs(options?: { silent?: boolean }) {
+  if (!options?.silent) {
+    loading.value = true
+  }
   selectedIds.value = []
   try {
     const params: any = { page: page.value, page_size: pageSize.value }
@@ -318,9 +331,11 @@ onMounted(async () => {
   syncTaskIdFromRoute(true)
   // 进页即把侧栏的「失败日志」角标标记为已读——用户已经站在这一页上了，再红着没有意义
   badgesStore.ackLogsFailed()
-  // 拉一次账户偏好（记忆化，去过任务页就不再发请求）：「查看」已结束日志时要读 log_open_at_bottom（#147）。
+  // 拉一次账户偏好（记忆化，去过任务页就不再发请求）：「查看」已结束日志时要读 log_open_at_bottom（#147）与 log_font_size（#203）。
   // 不 await：列表不依赖它；新浏览器首次进页就被深链自动打开的那一条，可能还按本机默认停在顶部一次，可以接受。
-  void ensureListPreferencesLoaded()
+  void ensureListPreferencesLoaded().then(() => {
+    logFontSize.value = readListPreference('log_font_size')
+  })
   await loadLogs()
 })
 
@@ -330,10 +345,26 @@ onActivated(() => {
   // 而 MainLayout 的 keep-alive 是 :max="14"，第二次以后进本页只触发 onActivated、
   // 不再触发 onMounted，写进 if 里就只有首次访问才会清零。
   badgesStore.ackLogsFailed()
+  // 用户可能在任务日志弹窗或个人设置页刚改过字号，切回时同步一次
+  logFontSize.value = readListPreference('log_font_size')
+  clearActivateRefreshTimer()
   if (!mounted) {
-    void loadLogs()
+    // 已有缓存列表且非定向 task_id 跳转时，等切页动画走完再静默刷新，避免动画中闪现表格遮罩卡顿
+    if (logs.value.length > 0 && !routeTaskId.value) {
+      activateRefreshTimer = setTimeout(() => {
+        activateRefreshTimer = null
+        if (!isViewActive.value) return
+        void loadLogs({ silent: true })
+      }, 280)
+    } else {
+      void loadLogs()
+    }
   }
   mounted = false
+})
+
+onDeactivated(() => {
+  clearActivateRefreshTimer()
 })
 
 function handleSearch() {
@@ -396,7 +427,16 @@ function getStatusText(status: number | null) {
   return '未知'
 }
 
+function cycleLogFontSize() {
+  if (logFontSize.value === 'sm') logFontSize.value = 'md'
+  else if (logFontSize.value === 'md') logFontSize.value = 'lg'
+  else logFontSize.value = 'sm'
+  setListPreference('log_font_size', logFontSize.value)
+  detailFollow.onContentChange()
+}
+
 async function viewDetail(log: any) {
+  logFontSize.value = readListPreference('log_font_size')
   detailLog.value = log
   resetDetailBuffer()
   detailVisible.value = true
@@ -810,6 +850,7 @@ function onLogCardCommand(row: any, key: string) {
 }
 
 async function viewLogFile(file: any) {
+  logFontSize.value = readListPreference('log_font_size')
   try {
     const res = await taskApi.logFileContent(currentTaskId.value, file.filename, file.path)
     fileBuffer.reset()
@@ -955,6 +996,7 @@ function formatFileSize(size: number) {
 }
 
 onBeforeUnmount(() => {
+  clearActivateRefreshTimer()
   stopAutoRefresh()
   closeLogSSE()
   if (sseFlushRaf) {
@@ -1287,14 +1329,22 @@ onBeforeUnmount(() => {
               <span class="detail-hero-meta-item" v-if="detailLog.ended_at">结束 {{ formatDateTime(detailLog.ended_at) }}</span>
             </div>
           </div>
-          <button class="detail-hero-close" @click="detailVisible = false" aria-label="关闭">
-            <el-icon :size="16"><Close /></el-icon>
-          </button>
+          <div class="detail-hero-actions">
+            <el-tooltip content="切换字号（自动保存）" placement="bottom">
+              <button type="button" class="detail-hero-tool" @click="cycleLogFontSize" aria-label="切换字号">
+                <el-icon :size="15"><Operation /></el-icon>
+                <span>{{ logFontSize.toUpperCase() }}</span>
+              </button>
+            </el-tooltip>
+            <button class="detail-hero-close" @click="detailVisible = false" aria-label="关闭">
+              <el-icon :size="16"><Close /></el-icon>
+            </button>
+          </div>
         </div>
       </template>
 
       <div class="detail-body">
-        <div ref="logContentRef" class="detail-log dd-log-surface">
+        <div ref="logContentRef" class="detail-log dd-log-surface" :class="logFontSizeClass">
           <template v-if="detailHasContent">
             <button
               v-if="detailOmittedLines > 0"
@@ -1474,7 +1524,7 @@ onBeforeUnmount(() => {
       :fullscreen="dialogFullscreen"
       class="log-file-content-dialog"
     >
-      <div ref="fileContentRef" class="detail-log dd-log-surface">
+      <div ref="fileContentRef" class="detail-log dd-log-surface" :class="logFontSizeClass">
         <template v-if="fileHasContent">
           <button
             v-if="fileOmittedLines > 0"
@@ -2012,6 +2062,44 @@ html[data-dd-motion="rich"] .status-indicator-pulse {
   font-family: var(--dd-font-ui);
 }
 
+.detail-hero-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.detail-hero-tool {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--logs-border-soft);
+  border-radius: var(--dd-radius-control);
+  background: var(--dd-surface-solid);
+  color: var(--el-text-color-regular);
+  font-size: 12px;
+  font-weight: 600;
+  font-family: var(--dd-font-mono);
+  cursor: pointer;
+  transition:
+    color var(--dd-motion-fast) var(--dd-ease-standard),
+    background-color var(--dd-motion-fast) var(--dd-ease-standard),
+    border-color var(--dd-motion-fast) var(--dd-ease-standard);
+
+  &:hover {
+    color: var(--dd-accent-ink);
+    border-color: color-mix(in srgb, var(--dd-accent) 40%, var(--logs-border-soft));
+    background: color-mix(in srgb, var(--dd-accent) 6%, transparent);
+  }
+
+  &:focus-visible {
+    outline: 2px solid color-mix(in srgb, var(--dd-accent) 60%, transparent);
+    outline-offset: 1px;
+  }
+}
+
 // 关闭按钮：hover 只换底色/文字色，不做缩放、旋转与渐变辉光
 .detail-hero-close {
   width: 34px;
@@ -2090,7 +2178,7 @@ html[data-dd-motion="rich"] .status-indicator-pulse {
   overflow: auto;
   padding: 18px 22px;
   font-family: var(--dd-font-mono);
-  font-size: 13px;
+  font-size: 13.5px;
   line-height: 1.6;
   white-space: pre-wrap;
   word-break: break-all;
@@ -2098,6 +2186,18 @@ html[data-dd-motion="rich"] .status-indicator-pulse {
   // 日志正文窗口是容器类表面 → surface 档（与 global.scss 的 .dd-log-surface 同档）。
   // 详情弹窗那一处是铺满的，已在上面 :deep(.log-detail-dialog) 里单独压回 0。
   border-radius: var(--dd-radius-surface);
+
+  &.log-font-sm {
+    font-size: 12px;
+  }
+
+  &.log-font-md {
+    font-size: 13.5px;
+  }
+
+  &.log-font-lg {
+    font-size: 15px;
+  }
 }
 
 // 渲染窗口封顶提示：扁平虚线块，颜色全部从日志前景色派生，明暗两态自动适配
@@ -2338,6 +2438,15 @@ html[data-dd-motion="rich"] .detail-status-item--live::before {
   // 与其它弹窗统一成「关闭只在右下角」，自定义头部右上角这颗 × 收起，标题行也多出一点宽度
   .detail-hero-close {
     display: none;
+  }
+
+  .detail-hero-tool {
+    height: 30px;
+    padding: 0 8px;
+  }
+
+  .detail-log.log-font-md {
+    font-size: 12.5px;
   }
 
   // 状态分段的槽在 v3.3.2 由直角改成「按钮」角色令牌的圆角（global.scss 的 .dd-mobile-bleed 那条，

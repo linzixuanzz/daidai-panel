@@ -3,7 +3,7 @@ import type { AxiosAdapter, AxiosResponse, InternalAxiosRequestConfig } from 'ax
 import { ElMessage } from 'element-plus'
 import request from '@/api/request'
 import { EDITOR_PREFERENCES_DEFAULTS } from '@/utils/editorPreferences'
-import { ENVS_PAGE_SIZE_OPTIONS, TASKS_PAGE_SIZE_OPTIONS } from '@/utils/listPreferences'
+import { ENVS_PAGE_SIZE_OPTIONS, LOG_FONT_SIZE_OPTIONS, TASKS_PAGE_SIZE_OPTIONS } from '@/utils/listPreferences'
 import type { ListPreferences } from '@/utils/listPreferences'
 import notificationTypesFixture from './fixtures/notification-types.json'
 import {
@@ -508,10 +508,14 @@ function isDemoEnvsPageSize(value: unknown): value is ListPreferences['envs_page
   return typeof value === 'string' && (ENVS_PAGE_SIZE_OPTIONS as readonly string[]).includes(value)
 }
 
+function isDemoLogFontSize(value: unknown): value is ListPreferences['log_font_size'] {
+  return typeof value === 'string' && (LOG_FONT_SIZE_OPTIONS as readonly string[]).includes(value)
+}
+
 /**
  * 按白名单挑出合法的键，其余丢弃。
  *
- * JSON 类型照真实服务端卡死：tasks_page_size 只认数字、envs_page_size 只认字符串、
+ * JSON 类型照真实服务端卡死：tasks_page_size 只认数字、envs_page_size / log_font_size 只认字符串、
  * 其余开关（两个视图栏显隐、#147 的 log_open_at_bottom）只认布尔。
  * 前端上行发的就是这三种类型；mock 放宽成「"50" 也认」反而会把前端发错类型的问题藏起来，
  * 到了真面板上才变成一次静默失败（setListPreference 的 catch 是空的）。
@@ -525,6 +529,9 @@ function pickDemoListPreferences(source: Record<string, unknown>): DemoListPrefe
 
   const envsPageSize = source['envs_page_size']
   if (isDemoEnvsPageSize(envsPageSize)) picked.envs_page_size = envsPageSize
+
+  const logFontSize = source['log_font_size']
+  if (isDemoLogFontSize(logFontSize)) picked.log_font_size = logFontSize
 
   // 漏掉 log_open_at_bottom 的话，演示站里「日志查看」的设置只剩本机缓存那一份，mock 这份真源会静默丢掉它
   for (const key of ['tasks_view_all_hidden', 'tasks_view_groups_hidden', 'log_open_at_bottom'] as const) {

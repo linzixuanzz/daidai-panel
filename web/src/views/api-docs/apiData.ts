@@ -518,6 +518,7 @@ panel.add_or_update_env(
           { name: 'list.tasks_view_all_hidden', type: 'boolean', description: '定时任务页视图栏是否隐藏内置的「全部」标签，JSON 布尔。未设置时不下发，客户端按 false（显示）处理。自定义视图全部隐藏时，标签栏仍会保底显示「全部」' },
           { name: 'list.tasks_view_groups_hidden', type: 'boolean', description: '定时任务页视图栏是否整体隐藏顶栏分组页签（每个分组一个页签，来自任务的「分组:」标签；网页「视图管理」里叫「顶栏分组页签」的那个开关），JSON 布尔。未设置时不下发，客户端按 false（显示）处理。⚠️ 它不管列表里任务名旁边的分组小标签（那是网页「显示设置」里的「分组标签」，只存在本浏览器）；各个自定义视图自己的显隐也不在这里，那是全面板共用的，走视图管理接口' },
           { name: 'list.log_open_at_bottom', type: 'boolean', description: '打开【已结束】的日志时是否直接定位到底部，JSON 布尔，面板网页与 APP 共用。未设置时不下发，各客户端按自己的现状处理：面板网页按 false（停在开头），APP 按 true（底部）。运行中的日志一律自动跟随最新输出，不看这一项。v3.3.3 起才有：v3.3.1 / v3.3.2 的服务端会把它当成白名单外的键丢掉，PUT 回 200 但响应的 list 里没有它' },
+          { name: 'list.log_font_size', type: 'string', description: '日志查看器默认字号（#203），取值 "sm"（小）/ "md"（中，默认）/ "lg"（大）。未设置时不下发，客户端按 "md" 处理。刷新页面、换浏览器后保持用户选择的字号' },
         ],
       },
       {
@@ -534,12 +535,13 @@ panel.add_or_update_env(
           { name: 'editor.indent_guides', type: 'boolean', description: '缩进参考线开关。写入时是 JSON 布尔（面板前端提交的就是布尔），同样兼容 "on" / "off" / "true" / "false" 字符串以照顾 APP 与历史客户端。读出来统一是 JSON 布尔', example: 'true' },
           { name: 'editor.whitespace', type: 'string', description: '空白符显示，字符串，取值 none / selection / all', example: 'all' },
           { name: 'editor.indent_width', type: 'string', description: '缩进宽度，字符串，取值 auto / 2 / 4 / 6 / 8。⚠️ 传输层是字符串，要传 "4" 不是 4', example: 'auto' },
-          { name: 'list', type: 'object', required: false, description: '列表页 / 日志查看等界面偏好，取下面 5 个键的任意子集，只存你传了的键（稀疏存储）。不带这一项时这一组保持原样。⚠️ 每个键的 JSON 类型是固定的，类型不对（比如把 tasks_page_size 传成 "50"）同样回 400', example: '{ "tasks_page_size": 50 }' },
+          { name: 'list', type: 'object', required: false, description: '列表页 / 日志查看等界面偏好，取下面 6 个键的任意子集，只存你传了的键（稀疏存储）。不带这一项时这一组保持原样。⚠️ 每个键的 JSON 类型是固定的，类型不对（比如把 tasks_page_size 传成 "50"）同样回 400', example: '{ "tasks_page_size": 50 }' },
           { name: 'list.tasks_page_size', type: 'number', description: '定时任务页每页条数，JSON 数字，取值 10 / 20 / 50 / 100', example: '50' },
           { name: 'list.envs_page_size', type: 'string', description: '环境变量页每页条数，字符串，取值 "20" / "50" / "100" / "all"。⚠️ 传输层是字符串（因为有 all），要传 "50" 不是 50', example: 'all' },
           { name: 'list.tasks_view_all_hidden', type: 'boolean', description: '定时任务页视图栏是否隐藏「全部」标签，只收 JSON 布尔（这是新接口，不兼容 "on" / "off" 字符串）', example: 'true' },
           { name: 'list.tasks_view_groups_hidden', type: 'boolean', description: '定时任务页视图栏是否整体隐藏顶栏分组页签（网页「视图管理」里的「顶栏分组页签」开关），只收 JSON 布尔', example: 'false' },
           { name: 'list.log_open_at_bottom', type: 'boolean', description: '打开已结束的日志时是否直接定位到底部，只收 JSON 布尔（传 "on" 或 1 回 400）。面板网页与 APP 共用这一个值', example: 'true' },
+          { name: 'list.log_font_size', type: 'string', description: '日志查看器默认字号（#203），字符串，取值 "sm" / "md" / "lg"（其它值或非字符串回 400）', example: 'lg' },
         ],
         responseExample: JSON.stringify({
           editor: {

@@ -627,6 +627,10 @@ func TestUpdateListPreferencesRejectsInvalidValues(t *testing.T) {
 		// #147 的键同样只收 JSON bool：APP 等客户端照 editor 组发 "on" 或 1 都要 400，不能被悄悄吞掉。
 		{name: "log_open_at_bottom as on", body: `{"list":{"log_open_at_bottom":"on"}}`},
 		{name: "log_open_at_bottom as number", body: `{"list":{"log_open_at_bottom":1}}`},
+		// #203 的日志字号只收 sm / md / lg 三个小写字符串，大小写不对、数字或白名单外一律 400。
+		{name: "log_font_size out of whitelist", body: `{"list":{"log_font_size":"xl"}}`, wantMessage: "log_font_size"},
+		{name: "log_font_size wrong case", body: `{"list":{"log_font_size":"LG"}}`, wantMessage: "log_font_size"},
+		{name: "log_font_size as number", body: `{"list":{"log_font_size":14}}`},
 		{name: "list is not an object", body: `{"list":"tasks_page_size=50"}`},
 		// 同组里一个合法一个非法：合法的那个也不能落。
 		{name: "one valid one invalid key", body: `{"list":{"envs_page_size":"50","tasks_page_size":30}}`, wantMessage: "tasks_page_size"},
@@ -714,6 +718,10 @@ func TestGetListPreferencesDropsCorruptedValues(t *testing.T) {
 		// #147 的键同理：类型不对只丢它自己，null 当没有。
 		{list: `{"log_open_at_bottom":"1","tasks_page_size":20}`, want: map[string]any{"tasks_page_size": float64(20)}},
 		{list: `{"log_open_at_bottom":null}`, want: map[string]any{}},
+		// #203 的日志字号同理：白名单外或类型不对只丢它自己，null 当没有。
+		{list: `{"log_font_size":"xl","tasks_page_size":20}`, want: map[string]any{"tasks_page_size": float64(20)}},
+		{list: `{"log_font_size":14,"log_open_at_bottom":true}`, want: map[string]any{"log_open_at_bottom": true}},
+		{list: `{"log_font_size":null}`, want: map[string]any{}},
 		// 白名单外的键不下发。
 		{list: `{"tasks_page_size":50,"unknown_key":1}`, want: map[string]any{"tasks_page_size": float64(50)}},
 	}
@@ -903,5 +911,49 @@ func TestListPreferencesLogOpenAtBottom(t *testing.T) {
 	}
 	if len(list) != 2 {
 		t.Fatalf("expected tasks_page_size + log_open_at_bottom, got %#v", list)
+	}
+}
+
+// ⑩ #203「日志默认字号」挂在 list 组上的往返：
+// 验证首次只带 log_font_size 的 PUT 能落库（防止 empty() 漏判）、与其他 list 键合并互不覆盖、
+// 不触碰 editor 列，且切回默认档 "md" 后依然显式下发（换浏览器/刷新不丢失）。
+func TestListPreferencesLogFontSize(t *testing.T) {
+	setupEditorPrefsEnv(t)
+	engine := newProtectedRouter()
+
+	user := testutil.MustCreateUser(t, "list-log-font", "operator")
+	token := testutil.MustCreateAccessToken(t, user.Username, user.Role)
+
+	// 没存过：服务端不下发这个键，前端按 md 处理。
+	if list := listPrefsDecode(t, editorPrefsRequest(t, engine, http.MethodGet, token, "")); len(list) != 0 {
+		t.Fatalf("新用户的 list 必须为 {}，got %#v", list)
+	}
+
+	// 只带 log_font_size 的首次 PUT 必须落库，且 editor 列一个字节都不能动。
+	putRec := editorPrefsRequest(t, engine, http.MethodPut, token, `{"list":{"log_font_size":"lg"}}`)
+	for name, rec := range map[string]*httptest.ResponseRecorder{
+		"PUT": putRec,
+		"GET": editorPrefsRequest(t, engine, http.MethodGet, token, ""),
+	} {
+		list := listPrefsDecode(t, rec)
+		if value, ok := list["log_font_size"].(string); !ok || value != "lg" {
+			t.Fatalf("%s: log_font_size must be JSON string \"lg\", got %T %#v", name, list["log_font_size"], list["log_font_size"])
+		}
+		if editorPrefsDecodeStored(t, rec) {
+			t.Fatalf("%s: 只写 list 时 editor 的 stored 必须仍为 false: %s", name, rec.Body.String())
+		}
+	}
+	raw, _ := readPreferenceRawColumns(t, user.ID)
+	if raw.Editor != "" {
+		t.Fatalf("只写 list 时 editor 列必须保持空串，got %q", raw.Editor)
+	}
+
+	// 与其他 list 键并存，且切到 sm / md 都能正常更新并显式下发。
+	listPrefsDecode(t, editorPrefsRequest(t, engine, http.MethodPut, token, `{"list":{"log_open_at_bottom":true}}`))
+	for _, size := range []string{"sm", "md"} {
+		list := listPrefsDecode(t, editorPrefsRequest(t, engine, http.MethodPut, token, `{"list":{"log_font_size":"`+size+`"}}`))
+		if list["log_font_size"] != size || list["log_open_at_bottom"] != true {
+			t.Fatalf("update log_font_size=%s should preserve sibling keys, got %#v", size, list)
+		}
 	}
 }
