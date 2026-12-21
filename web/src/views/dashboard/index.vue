@@ -796,6 +796,15 @@ function refreshEverything() {
   void upcomingRef.value?.refresh();
 }
 
+function triggerScreenResize() {
+  // 进出大屏模式会切换侧栏显隐和全屏尺寸，主动通知 ECharts 等图表容器重新量宽
+  void nextTick(() => {
+    window.requestAnimationFrame(() => {
+      window.dispatchEvent(new Event("resize"));
+    });
+  });
+}
+
 async function enterScreenMode() {
   if (screenMode.value) return;
   stopEditing();
@@ -807,13 +816,15 @@ async function enterScreenMode() {
     if (document.visibilityState === "visible") refreshEverything();
   }, 30_000);
   void requestWakeLock();
+  triggerScreenResize();
   try {
     // iOS Safari 等不支持时直接跳过：仍然是大屏布局，只是不全屏
     if (document.documentElement.requestFullscreen && !document.fullscreenElement) {
       await document.documentElement.requestFullscreen();
+      triggerScreenResize();
     }
   } catch {
-    // 用户拒绝 / 不是由点击触发：保持大屏布局，按右上角的 × 或 Esc 退出
+    // 用户拒绝 / 不是由点击触发：保持大屏布局，按右上角的「退出大屏」或 Esc 退出
   }
 }
 
@@ -834,6 +845,7 @@ function exitScreenMode() {
   if (document.fullscreenElement) {
     void document.exitFullscreen?.().catch(() => {});
   }
+  triggerScreenResize();
 }
 
 /** 退出全屏（浏览器自己的 Esc、F11、系统手势）= 退出大屏 */
@@ -941,14 +953,30 @@ onBeforeUnmount(() => {
       </template>
     </div>
 
-    <!-- ============ 大屏时钟（右上角）============ -->
-    <div v-if="screenMode" class="dash-clock">
-      <span class="dash-clock__time">{{ clockText }}</span>
-      <span class="dash-clock__date">{{ clockDate }}</span>
-      <button class="dash-clock__exit" type="button" title="退出大屏（Esc）" @click="exitScreenMode">
-        <el-icon :size="14"><Close /></el-icon>
-      </button>
-    </div>
+    <!-- ============ 大屏顶栏（监控状态 + 实时时钟 + 退出入口，文档流排布避免被 contain 裁切或遮挡卡片）============ -->
+    <header v-if="screenMode" class="dash-screen-bar">
+      <div class="dash-screen-bar__status">
+        <span class="dash-screen-bar__dot" aria-hidden="true"></span>
+        <span class="dash-screen-bar__badge">监控大屏</span>
+        <span class="dash-screen-bar__meta">最近更新：{{ updatedHint }} · 每 30 秒自动刷新</span>
+      </div>
+      <div class="dash-screen-bar__clock">
+        <span class="dash-clock__time">{{ clockText }}</span>
+        <span class="dash-clock__date">{{ clockDate }}</span>
+        <button class="dash-screen-bar__btn" type="button" title="立即刷新" aria-label="立即刷新" @click="refreshEverything">
+          <el-icon :size="14"><Refresh /></el-icon>
+        </button>
+        <button
+          class="dash-screen-bar__btn dash-screen-bar__btn--exit"
+          type="button"
+          title="退出大屏（Esc）"
+          @click="exitScreenMode"
+        >
+          <el-icon :size="14"><Close /></el-icon>
+          <span>退出大屏</span>
+        </button>
+      </div>
+    </header>
 
     <!-- ============ Bento 栅格 ============ -->
     <section ref="bentoRef" class="dash-bento">
@@ -1098,7 +1126,7 @@ onBeforeUnmount(() => {
             <ExecutionTrendChart
               v-if="showTrendChart"
               :stats="dailyStats"
-              :font-scale="screenMode ? 1.25 : 1"
+              :font-scale="screenMode ? 1.2 : 1"
             />
             <div v-else class="trend-chart-placeholder">
               <div class="placeholder-bar"></div>
@@ -1301,9 +1329,8 @@ onBeforeUnmount(() => {
   color: var(--dd-text);
 
   &.is-screen {
-    --dash-scale: 1.25;
-    // 大屏模式下为右上角 fixed 时钟预留顶部避让空间，绝不遮挡首行右侧 KPI 卡片头
-    padding-top: 56px;
+    --dash-scale: 1.2;
+    padding: 0 2px 12px;
   }
 }
 
@@ -2283,59 +2310,138 @@ html[data-dd-motion="rich"] .dash-kpi:hover {
   opacity: 0.35;
 }
 
-// ============ 大屏时钟 ============
-.dash-clock {
-  position: fixed;
-  top: 14px;
-  right: 22px;
-  z-index: 20;
+// ============ 大屏顶栏与大屏比例适配 ============
+// 文档流布局放左右两端，正中留空避开浏览器原生「按 Esc 退出全屏」提示，且不会被 .route-shell 裁切。
+.dash-screen-bar {
   display: flex;
-  align-items: baseline;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  padding: 2px 0;
+}
+
+.dash-screen-bar__status,
+.dash-screen-bar__clock {
+  display: inline-flex;
+  align-items: center;
   gap: 10px;
-  padding: 6px 12px;
+  padding: 6px 14px;
   border-radius: var(--dd-radius-pill);
   background: var(--dd-overlay);
   border: var(--dd-border-width, 1px) solid var(--dd-border);
   box-shadow: var(--dd-shadow-popper);
 }
 
-.dash-clock__time {
-  font-family: var(--dd-font-mono);
-  font-size: 22px;
+// 状态圆点：白名单，固定正圆
+.dash-screen-bar__dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--dd-ok);
+  flex-shrink: 0;
+}
+
+.dash-screen-bar__badge {
+  font-size: 13px;
   font-weight: 700;
   color: var(--dd-text);
+  white-space: nowrap;
+}
+
+.dash-screen-bar__meta {
+  font-size: 12px;
+  color: var(--dd-text-3);
+  white-space: nowrap;
+}
+
+.dash-clock__time {
+  font-family: var(--dd-font-mono);
+  font-size: 20px;
+  font-weight: 700;
+  line-height: 1;
+  color: var(--dd-text);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .dash-clock__date {
   font-size: 13px;
-  color: var(--dd-text-3);
+  color: var(--dd-text-2);
+  white-space: nowrap;
 }
 
-// 退出按钮平时几乎看不见，悬停时出现（触屏设备没有 Esc，给一个退出口）
-.dash-clock__exit {
-  align-self: center;
+.dash-screen-bar__btn {
   display: inline-flex;
-  padding: 3px;
-  border: none;
-  border-radius: 50%;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 8px;
+  border: var(--dd-border-width, 1px) solid transparent;
+  border-radius: var(--dd-radius-pill);
   background: transparent;
-  color: var(--dd-text-3);
+  color: var(--dd-text-2);
+  font-size: 12px;
+  font-weight: 500;
   cursor: pointer;
-  opacity: 0.25;
-  transition: opacity var(--dd-motion-fast) var(--dd-ease-standard);
+  opacity: 0.72;
+  transition:
+    opacity var(--dd-motion-fast) var(--dd-ease-standard),
+    background-color var(--dd-motion-fast) var(--dd-ease-standard),
+    color var(--dd-motion-fast) var(--dd-ease-standard),
+    border-color var(--dd-motion-fast) var(--dd-ease-standard);
 
-  .dash-clock:hover & {
+  &:hover {
     opacity: 1;
+    background: var(--dd-surface-3);
+    color: var(--dd-text);
+    border-color: var(--dd-border);
+  }
+
+  &--exit:hover {
+    color: var(--dd-err-ink);
+    border-color: color-mix(in srgb, var(--dd-err) 35%, transparent);
+    background: color-mix(in srgb, var(--dd-err) 10%, transparent);
   }
 }
 
-// 大屏模式：卡片里的操作按钮全部隐藏
-.is-screen .dash-hide-in-screen {
+// 大屏模式：卡片里的操作按钮全部隐藏，并同步放大圆环与执行流列宽，避免 1.2x 字号挤边
+.is-screen {
+  .dash-hide-in-screen {
+    display: none !important;
+  }
+
+  .dash-health {
+    width: 224px;
+  }
+
+  .dash-health__ring {
+    width: 164px;
+    height: 164px;
+  }
+
+  .res-ring__box {
+    max-width: 108px;
+  }
+
+  .feed-row__dur {
+    min-width: 58px;
+  }
+
+  .feed-row__time {
+    width: 88px;
+  }
+
+  .dash-attention-body {
+    max-height: 440px;
+  }
+}
+
+// 大屏模式：共享的「需要关注」列表跟着放大（组件本身按 1 倍字号写），并隐藏卡片内交互按钮
+.is-screen :deep(.attn-row__actions) {
   display: none !important;
 }
 
-// 大屏模式：共享的「需要关注」列表跟着放大（组件本身按 1 倍字号写）
 .is-screen :deep(.attn-row__text b) {
   font-size: fs(13.5px);
 }
@@ -2356,20 +2462,36 @@ html[data-dd-motion="rich"] .dash-kpi__icon.is-spinning {
   animation: dash-spin 2.4s linear infinite;
 }
 
-html[data-dd-motion="rich"] .is-on .dash-live__dot {
+html[data-dd-motion="rich"] .is-on .dash-live__dot,
+html[data-dd-motion="rich"] .dash-screen-bar__dot {
   animation: dash-pulse 1.6s ease-in-out infinite;
 }
 
 // ============ 响应式 ============
 // 12 栏降级断点由 1100px 提至 1280px：侧栏展开时 1101~1280px 窗口内容区不足 1040px，
-// 提前切单列可彻底避免 Hero / KPI / 资源 / 执行流被挤成窄卡
+// 提前切单列可彻底避免 Hero / KPI / 资源 / 执行流被挤成窄卡；
+// 大屏模式已隐藏侧栏（多出 244px 宽度），1025~1280px 保持 12 栏多列布局，只在 ≤1024px 降级单列。
 @media (max-width: 1280px) {
-  .dash-bento .dash-item {
-    grid-column: span 12;
-  }
+  .dashboard-page:not(.is-screen) {
+    .dash-bento .dash-item {
+      grid-column: span 12;
+    }
 
-  .dash-kpis {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    .dash-kpis {
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+    }
+  }
+}
+
+@media (max-width: 1024px) {
+  .dashboard-page.is-screen {
+    .dash-bento .dash-item {
+      grid-column: span 12;
+    }
+
+    .dash-kpis {
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+    }
   }
 }
 
@@ -2419,6 +2541,18 @@ html[data-dd-motion="rich"] .is-on .dash-live__dot {
 <!-- 大屏模式的外壳部分（非 scoped）：侧栏、顶栏属于外壳，这里只用 <html> 上的类把它们藏起来，不改 MainLayout -->
 <style lang="scss">
 html.dd-screen-mode {
+  body {
+    padding-top: 0 !important;
+  }
+
+  // 主外壳是两列 grid（侧栏列 + 内容列）。隐藏侧栏时必须同步切回单列 1fr，
+  // 否则 .layout-main-wrap 会落进第 1 列（展开 244px / 收起 84px），整页被挤压到左侧窄条。
+  .layout-container {
+    grid-template-columns: minmax(0, 1fr) !important;
+    height: 100dvh !important;
+  }
+
+  #dd-demo-banner,
   .layout-aside,
   .layout-header,
   .layout-mobile-drawer {
@@ -2426,7 +2560,12 @@ html.dd-screen-mode {
   }
 
   .layout-main {
-    padding: 20px 24px;
+    padding: 16px 24px 24px !important;
+  }
+
+  // 解除内容区 layout containment，避免大屏下的全屏浮层或弹窗被局部包含块裁切
+  .route-shell {
+    contain: none !important;
   }
 }
 </style>

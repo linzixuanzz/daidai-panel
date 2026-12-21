@@ -73,7 +73,7 @@
           if (lite) root.setAttribute('data-dd-lite', 'on');
 
           // 动效：旧值 always → rich、reduce → off（只读不回写）；跟随系统时：减少动效 → off，否则 subtle（v4.0.2 起 rich 只能显式选）；
-          // 流畅模式下最多 subtle；整页 View Transitions（dd-vt）只在 rich
+          // 流畅模式下最多 subtle；切页统一走 MainLayout 方向感知 GPU 过渡
           var motion = pick(read('dd:appearance:motion'), ['system', 'rich', 'subtle', 'off', 'always', 'reduce'], 'system');
           motion = motion === 'always' ? 'rich' : motion === 'reduce' ? 'off' : motion;
           var cores = navigator.hardwareConcurrency;
@@ -83,7 +83,6 @@
           root.setAttribute('data-dd-motion', level);
           root.classList.toggle('dd-motion-force', motion === 'rich' || motion === 'subtle');
           root.classList.toggle('dd-motion-off', level === 'off');
-          root.classList.toggle('dd-vt', level === 'rich' && typeof document.startViewTransition === 'function');
 
           // 主色：本机 > 全站。主色上的文字取白 / 近黑里对比度高的那个（WCAG 相对亮度）
           var accent = hex(read('dd:appearance:accent')) || hex(site.panel_accent_color);

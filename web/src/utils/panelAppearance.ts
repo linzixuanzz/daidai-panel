@@ -294,10 +294,8 @@ export async function fetchAndApplyPanelAppearance() {
  *                    （design 原文只写了 rich；subtle 也挂是因为「显式选克制」时系统开着减少动效，
  *                     不挂的话会被媒体查询压成 1ms，等于偷偷变成了关闭，与「显式档位原样生效」矛盾）
  *   dd-motion-off：解析结果是 off（显式关闭，或跟随系统且系统开着减少动效）；
- *   dd-vt：浏览器支持 View Transitions 且解析结果是 rich（v4.0.2 起只有显式丰富才走整页截图切页）。
- *          切页动画交给 View Transitions，motion.scss 按它关掉 MainLayout 自带的 page-shell 进出场；
- *          其余档位走 page-shell 的轻量淡入。
  *   流畅模式（data-dd-lite，见下方 applyLitePreference）开着时，解析结果最多是 subtle。
+ *   切页过渡已统一走 MainLayout 方向感知纯 GPU 合成动画（rich / subtle 分档，off 档关闭）。
  *
  * 刻意做成本机偏好（localStorage），不进服务端的 system_configs：
  * 它回答的是「这台设备前的人想不想看动画」，和 panel_shape_style 那种「整个面板长什么样」不是一类；
@@ -313,7 +311,6 @@ export type MotionLevel = 'rich' | 'subtle' | 'off'
 const MOTION_PREFERENCE_STORAGE_KEY = 'dd:appearance:motion'
 const MOTION_FORCE_CLASS = 'dd-motion-force'
 const MOTION_OFF_CLASS = 'dd-motion-off'
-const MOTION_VT_CLASS = 'dd-vt'
 
 function normalizeMotionPreference(raw?: string | null): MotionPreference | null {
   const value = String(raw ?? '').trim().toLowerCase()
@@ -402,8 +399,6 @@ export function applyMotionPreference(raw?: string | null): MotionPreference {
   root.setAttribute('data-dd-motion', level)
   root.classList.toggle(MOTION_FORCE_CLASS, next === 'rich' || next === 'subtle')
   root.classList.toggle(MOTION_OFF_CLASS, level === 'off')
-  // 整页截图切页只在显式丰富（解析为 rich）时启用；克制档走 MainLayout 的轻量淡入
-  root.classList.toggle(MOTION_VT_CLASS, level === 'rich' && typeof document.startViewTransition === 'function')
   // 显式切换档位时，低端设备的「跟随系统 → 模糊归 0」可能随之变化，主题外观要重算一次。
   // 不传参的重放（main.ts 首屏）不重算：那时 applyThemeAppearance 紧跟着就会调。
   if (explicit) {
@@ -474,7 +469,7 @@ export function applyLitePreference(raw?: LitePreference): LitePreference | null
   } else {
     litePreference = readLiteFromStorage()
   }
-  // 动效档位（rich 封顶成 subtle、dd-vt 类）与外观（data-dd-lite、data-dd-glass）都要重算
+  // 动效档位（rich 封顶成 subtle）与外观（data-dd-lite、data-dd-glass）都要重算
   applyMotionPreference()
   applyThemeAppearance()
   return litePreference

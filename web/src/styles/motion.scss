@@ -37,6 +37,16 @@
   --dd-accent-ring: color-mix(in oklab, var(--dd-accent) 42%, transparent);
   --dd-spot-border: color-mix(in oklab, var(--dd-accent) 85%, var(--dd-accent-2));
   --dd-spot-fill: color-mix(in oklab, var(--dd-accent) 9%, transparent);
+  // 切页动效参数（MainLayout 方向感知切页读取）：
+  // 全部仅动 transform / opacity（零 filter: blur、零整页 View Transition 截图冻结），
+  // rich 档舒展富有层次，subtle 档利落顺滑，off 档由全局规则彻底关闭。
+  --dd-page-enter-duration: 340ms;
+  --dd-page-leave-duration: 145ms;
+  --dd-page-enter-offset: 20px;
+  --dd-page-leave-offset: 12px;
+  --dd-page-leave-scale: 0.988;
+  --dd-page-enter-ease: cubic-bezier(0.16, 1, 0.3, 1);
+  --dd-page-leave-ease: cubic-bezier(0.4, 0, 1, 1);
 }
 
 @supports (transition-timing-function: linear(0, 1)) {
@@ -50,10 +60,15 @@
 html[data-dd-motion="subtle"] {
   --dd-spring: var(--dd-ease-decelerate);
   --dd-spring-soft: var(--dd-ease-decelerate);
-  // v4.0.2（#182）：克制档（含「跟随系统」默认）切页不走 View Transitions，而是 MainLayout 的 page-shell 淡入，
-  // 时长收到 150ms 内，只动 opacity 与 8px 位移。系统减少动效时 global.scss 的 (0,2,0) 压缩仍压过这里的 (0,1,1)。
-  --dd-motion-page-enter: 150ms;
-  --dd-motion-page-leave: 100ms;
+  // 克制档（含「跟随系统」默认）：缩短切页时长与位移，保持自然流畅的方向切换感，同时保持极低渲染开销。
+  --dd-motion-page-enter: 240ms;
+  --dd-motion-page-leave: 110ms;
+  --dd-page-enter-duration: 240ms;
+  --dd-page-leave-duration: 110ms;
+  --dd-page-enter-offset: 12px;
+  --dd-page-leave-offset: 8px;
+  --dd-page-leave-scale: 0.994;
+  --dd-page-enter-ease: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 @keyframes dd-fade-in {
@@ -93,7 +108,8 @@ html[data-dd-motion="subtle"] {
 }
 
 // ---------------------------------------------------------------------------
-// 交错入场 .dd-rise：父级给子项写内联 --dd-i（0,1,2…），每项延迟 65ms。
+// 交错入场 .dd-rise：父级给子项写内联 --dd-i（0,1,2…），纯 GPU 合成层位移 + 淡入（移除 filter: blur 与 scale，
+// 避免首访切页时多张卡片并发模糊导致掉帧，也不扭曲表格与 ECharts 首次量宽）。
 // 只在元素【首次创建】时播一次；keep-alive 页面切回来不会重播，这是刻意的。
 // 填充模式用 backwards 而不是 both：结束后动画不再「生效」，不会残留在 getAnimations() 里，
 // 也不会在元素上留一份 transform 把页内 position:fixed 的弹窗包住（同 MainLayout 切页那条约束）。
@@ -101,24 +117,35 @@ html[data-dd-motion="subtle"] {
 @keyframes dd-rise {
   from {
     opacity: 0;
-    transform: translateY(18px) scale(0.985);
-    filter: blur(6px);
+    transform: translate3d(0, 14px, 0);
   }
   to {
     opacity: 1;
-    transform: none;
-    filter: none;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes dd-rise-subtle {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
   }
 }
 
 .dd-rise {
-  animation: dd-rise 0.85s var(--dd-ease-emphasized) backwards;
-  animation-delay: calc(var(--dd-i, 0) * 65ms);
+  animation: dd-rise 0.44s cubic-bezier(0.16, 1, 0.3, 1) backwards;
+  animation-delay: calc(min(var(--dd-i, 0), 8) * 38ms);
 }
 
 html[data-dd-motion="subtle"] .dd-rise {
-  animation-name: dd-fade-in;
-  animation-duration: 0.4s;
+  animation-name: dd-rise-subtle;
+  animation-duration: 0.28s;
+  animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+  animation-delay: calc(min(var(--dd-i, 0), 6) * 24ms);
 }
 
 html[data-dd-motion="off"] .dd-rise {
@@ -180,7 +207,9 @@ html:not([data-dd-motion="rich"]) .dd-spot::after {
 }
 
 // ---------------------------------------------------------------------------
-// 运行中流光 .dd-running-flow：一圈主色光沿边框转。rich 档转动，其余档位是一圈静止的主色描边。
+// 运行中流光 .dd-running-flow：默认取运行中语义色 --dd-ok（可由调用方 --dd-flow-color 覆写），
+// 与定时任务「运行中」绿色标签保持同色系，彻底避免极光等紫色主色主题在绿标边缘出现紫色定色冲突。
+// rich 档一圈柔和绿光沿边框转动；其余档位是克制的同色细描边。
 // ⚠️ 占用 ::before，元素自己不能再用。表格行（tr）上 position 不可靠，请挂在行内的块级容器上。
 // ---------------------------------------------------------------------------
 @keyframes dd-flow-spin {
@@ -199,7 +228,13 @@ html:not([data-dd-motion="rich"]) .dd-spot::after {
   inset: 0;
   border-radius: inherit;
   padding: 1.5px;
-  background: conic-gradient(from var(--dd-angle), transparent 0 62%, var(--dd-accent) 80%, var(--dd-accent-2) 92%, transparent 100%);
+  background: conic-gradient(
+    from var(--dd-angle),
+    transparent 0 58%,
+    color-mix(in srgb, var(--dd-flow-color, var(--dd-ok)) 85%, transparent) 78%,
+    var(--dd-flow-color-2, color-mix(in srgb, var(--dd-flow-color, var(--dd-ok)) 65%, white)) 90%,
+    transparent 100%
+  );
   -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
   mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
   -webkit-mask-composite: xor;
@@ -210,7 +245,7 @@ html:not([data-dd-motion="rich"]) .dd-spot::after {
 
 html:not([data-dd-motion="rich"]) .dd-running-flow::before {
   animation: none;
-  background: color-mix(in srgb, var(--dd-accent) 70%, transparent);
+  background: color-mix(in srgb, var(--dd-flow-color, var(--dd-ok)) 42%, transparent);
 }
 
 // ---------------------------------------------------------------------------
@@ -262,67 +297,14 @@ html:not([data-dd-motion="rich"]) .dd-running-flow::before {
 }
 
 // ---------------------------------------------------------------------------
-// View Transitions：切页（router/index.ts）与切主题 / 主色（utils/motion.ts 的 withThemeTransition）。
-// 不支持 document.startViewTransition 的浏览器两个类都不会出现，这一段整体不生效。
+// View Transitions：仅保留切主题 / 主色时的圆形扩散（utils/motion.ts 的 withThemeTransition）。
+// 切页已统一改为 MainLayout 的纯 GPU 合成层方向感知过渡（零整页截图冻结、零 blur 掉帧），
+// 不再对路由切页挂 startViewTransition。
 // ---------------------------------------------------------------------------
-
-// 切页：内容区只在过渡期间命名。常驻的 view-transition-name 会让 .route-shell 自成层叠上下文，
-// 移动端原地渲染的弹窗会被关进去（spec 里 iOS 弹窗那条坑），所以由路由钩子在过渡前后加删 dd-vt-page。
-html.dd-vt-page .route-shell {
-  view-transition-name: dd-main;
-}
-
-@keyframes dd-vt-out {
-  to {
-    opacity: 0;
-    transform: translateY(-10px) scale(0.985);
-    filter: blur(6px);
-  }
-}
-
-@keyframes dd-vt-in {
-  from {
-    opacity: 0;
-    transform: translateY(22px) scale(0.985);
-    filter: blur(8px);
-  }
-}
-
-html.dd-vt-page::view-transition-group(dd-main) {
-  overflow: clip;
-}
-
-// 禁用默认 plus-lighter 混合避免亮色重叠泛白；object-fit: none + top 防止高度变化时内容被拉伸变形
-html.dd-vt-page::view-transition-old(dd-main),
-html.dd-vt-page::view-transition-new(dd-main) {
-  mix-blend-mode: normal;
-  height: 100%;
-  object-fit: none;
-  object-position: top;
-}
-
-html.dd-vt-page::view-transition-old(dd-main) {
-  animation: dd-vt-out 0.26s var(--dd-ease-emphasized) both;
-}
-
-html.dd-vt-page::view-transition-new(dd-main) {
-  animation: dd-vt-in 0.6s var(--dd-ease-emphasized) both;
-}
-
-// 克制档不再走 View Transitions 切页（v4.0.2，见 router/index.ts），原来那两条 subtle 专用的淡入淡出已删除
 
 // 切主题：新旧两张整页快照都不做默认的交叉淡化，由 withThemeTransition 在新快照上做圆形 clip-path 扩散
 html.dd-vt-theme::view-transition-old(root),
 html.dd-vt-theme::view-transition-new(root) {
   animation: none;
   mix-blend-mode: normal;
-}
-
-// View Transitions 可用且档位是 rich（v4.0.2 起只有显式丰富）时，<html> 上常驻 dd-vt 类（applyMotionPreference 维护）：
-// 这时切页动画交给 View Transitions，MainLayout 自带的 page-shell 进出场必须关掉，否则两套切页动画叠在一起。
-// MainLayout 那两条是 scoped 的 `.page-shell-*-active[data-v-x]`（0,2,0），这里 (0,2,1) 压过它，不需要 !important。
-// 去掉 animation 后 Vue 的 <transition> 量不到时长，离场节点会在下一帧直接摘掉，不会和新页面叠着。
-html.dd-vt .page-shell-enter-active,
-html.dd-vt .page-shell-leave-active {
-  animation: none;
 }

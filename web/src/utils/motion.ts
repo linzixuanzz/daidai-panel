@@ -46,8 +46,6 @@ export function withThemeTransition(update: () => void, origin?: TransitionOrigi
   const radius = Math.hypot(Math.max(x, window.innerWidth - x), Math.max(y, window.innerHeight - y))
   const root = document.documentElement
   const seq = ++themeVtSeq
-  // 如果切页过渡还没结束就立刻切主题，先摘掉 dd-vt-page，避免内容区被单独拎出来与整页扩散脱节
-  root.classList.remove('dd-vt-page')
   root.classList.add('dd-vt-theme')
 
   let transition: ViewTransition

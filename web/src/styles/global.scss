@@ -3030,6 +3030,8 @@ $dd-motion-essential: ".is-loading, .is-loading *, .el-loading-spinner, .el-load
   --dd-motion-slow: 1ms;
   --dd-motion-page-enter: 1ms;
   --dd-motion-page-leave: 1ms;
+  --dd-page-enter-duration: 1ms;
+  --dd-page-leave-duration: 1ms;
   --dd-motion-overlay: 1ms;
   --dd-motion-overlay-leave: 1ms;
   --dd-motion-popper: 1ms;

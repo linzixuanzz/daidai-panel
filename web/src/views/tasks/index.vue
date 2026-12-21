@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted, onBeforeUnmount, onActivated, computed, watch, nextTick } from 'vue'
+import { ref, onMounted, onBeforeUnmount, onActivated, onDeactivated, computed, watch, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { taskApi } from '@/api/task'
 import type { TaskRecentRun } from '@/api/task'
@@ -782,13 +782,25 @@ function syncStatusPolling() {
   stopStatusPolling()
 }
 
-async function loadTasks() {
+async function loadTasks(options?: { silent?: boolean }) {
   // 请求序号闸（说明见 loadTasksSeq）：记下本次序号，响应回来时已经不是最新一次就整个丢弃
   const seq = ++loadTasksSeq
-  loading.value = true
+  if (!options?.silent) {
+    loading.value = true
+  }
   try {
     const res = await taskApi.list(buildTaskListParams())
     if (seq !== loadTasksSeq) return
+    // keep-alive 回切后的静默刷新：成员与顺序完全未变时优先就地刷新字段，
+    // 避免整表卸载重建 DOM 和销毁重挂 SortableJS 引发卡顿。
+    const incomingRows = Array.isArray(res.data) ? res.data : []
+    const sameOrder = incomingRows.length === tasks.value.length
+      && incomingRows.every((row: any, idx: number) => Number(row?.id) === Number(tasks.value[idx]?.id))
+    if (options?.silent && sameOrder && mergeTaskListInPlace(incomingRows, res.total)) {
+      syncStatusPolling()
+      void loadRecentRuns()
+      return
+    }
     tasks.value = res.data
     total.value = res.total
     syncStatusPolling()
@@ -893,6 +905,21 @@ async function handleRouteQueryAction() {
 }
 
 let skipInitialActivated = true
+let activateRefreshTimer: ReturnType<typeof setTimeout> | null = null
+
+function clearActivateRefreshTimer() {
+  if (activateRefreshTimer) {
+    clearTimeout(activateRefreshTimer)
+    activateRefreshTimer = null
+  }
+}
+
+function hasPendingRouteQueryAction(query = route.query) {
+  return query.create === '1'
+    || query.autoCreate === '1'
+    || (typeof query.keyword === 'string' && query.keyword.trim() !== '')
+    || (Number(query.task_id) > 0 && query.action === 'run')
+}
 
 /**
  * 每页条数跟随账户（issue #143 桌面端第 1 条）：把服务端存的值应用到本页。
@@ -925,8 +952,23 @@ onActivated(async () => {
     skipInitialActivated = false
     return
   }
-  await Promise.all([loadTasks(), loadNotificationChannels(), loadDefaultPythonVersion()])
-  await handleRouteQueryAction()
+  clearActivateRefreshTimer()
+  // 带路由动作参数或尚无缓存数据时立即刷新；普通侧栏回切延后到切页入场动画结束再静默刷新，
+  // 避免动画中段挂载 v-loading 遮罩与整表重绘导致掉帧卡顿，快速连点切 Tab 时也会自动取消。
+  if (hasPendingRouteQueryAction() || tasks.value.length === 0) {
+    await Promise.all([loadTasks(), loadNotificationChannels(), loadDefaultPythonVersion()])
+    await handleRouteQueryAction()
+    return
+  }
+  activateRefreshTimer = setTimeout(() => {
+    activateRefreshTimer = null
+    if (!isViewActive.value) return
+    void Promise.all([loadTasks({ silent: true }), loadNotificationChannels(), loadDefaultPythonVersion()])
+  }, 280)
+})
+
+onDeactivated(() => {
+  clearActivateRefreshTimer()
 })
 
 // 已经停在任务页时，命令面板 / 别处再跳 `/tasks?create=1`、`/tasks?keyword=…` 只改了 query：
@@ -938,15 +980,12 @@ onActivated(async () => {
 //   它处理完会 replace 成不带 query 的 /tasks，这次变化不带这些键，直接跳过，不会循环。
 watch(() => route.query, (query) => {
   if (!isViewActive.value || route.path !== '/tasks') return
-  const hasAction = query.create === '1'
-    || query.autoCreate === '1'
-    || (typeof query.keyword === 'string' && query.keyword.trim() !== '')
-    || (Number(query.task_id) > 0 && query.action === 'run')
-  if (!hasAction) return
+  if (!hasPendingRouteQueryAction(query)) return
   void handleRouteQueryAction()
 })
 
 onBeforeUnmount(() => {
+  clearActivateRefreshTimer()
   stopStatusPolling()
   stopDragAutoScroll()
   clearQueuedSortableInit()
@@ -1371,7 +1410,7 @@ async function handleCopy(task: any) {
 }
 
 // 置顶行挂 task-row-pinned，样式见 <style> 里的「Pinned Row」（与环境变量页同一套）。
-// 运行中的行挂 task-row-running（整行淡主色底 + 左缘主色竖条），流光圈在「状态」格里（.dd-running-flow 不能挂在 tr 上）。
+// 运行中的行挂 task-row-running（整行淡绿底 + 左缘绿色竖条），流光圈在「状态」格里（.dd-running-flow 不能挂在 tr 上）。
 // 类名由 el-table 每次渲染按行数据重算，轮询就地合并、拖拽重排之后都跟着数据走，不会挂错行。
 function getRowClassName({ row }: { row: any }) {
   const classes: string[] = []
@@ -3130,21 +3169,42 @@ async function handleImport(event: Event) {
 }
 
 // ===== v4.0 F5：运行中流光 / 「最近 20 次」小柱 / 展开行健康画像 =====
-// 状态格外层：尺寸贴着标签，运行中时挂 .dd-running-flow，流光圈沿标签边缘转，不改变行高
+// 状态格外层：尺寸贴着标签，运行中时挂 .dd-running-flow，流光圈沿标签边缘转，不改变行高。
+// 运行中状态统一走绿色语义（--dd-ok），彻底避免极光等紫色主色主题下绿标配紫边/紫底的视觉冲突。
 .task-status-wrap {
   display: inline-flex;
   vertical-align: middle;
   border-radius: var(--dd-radius-control);
+
+  // 运行中标签给足实底混色与清晰的同色描边，叠在运行中淡绿行底上依然轮廓干净、不透底发灰
+  &.dd-running-flow :deep(.el-tag--success) {
+    background-color: color-mix(in srgb, var(--dd-ok) 13%, var(--dd-surface-solid));
+    border-color: color-mix(in srgb, var(--dd-ok) 42%, var(--dd-surface-solid));
+  }
 }
 
-// 运行中整行：淡主色底 + 首格左缘 3px 主色竖条（写法同上面的置顶行；两者同时成立时竖条取运行中）。
+// rich 档由 .dd-running-flow::before 绘制动态绿色流光边框，隐藏标签自身描边避免双边叠影
+html[data-dd-motion="rich"] .task-status-wrap.dd-running-flow :deep(.el-tag--success) {
+  border-color: transparent;
+}
+
+// 非 rich 档（默认的 subtle 与 off）直接由标签自身的绿色边框承接轮廓，
+// 不再在标签外缘叠加 1.5px 静态伪元素定色，消除双层边与紫边冲突。
+html:not([data-dd-motion="rich"]) .task-status-wrap.dd-running-flow::before {
+  display: none;
+}
+
+// 运行中整行：淡绿语义底 + 首格左缘 3px 绿色竖条（写法同上面的置顶行；两者同时成立时竖条取运行中）。
 // 底色用 background-image 叠一层，不动 background-color：固定列的 `background: inherit`、行 hover 底色都照常生效。
 :deep(.el-table .task-row-running > td) {
-  background-image: linear-gradient(var(--dd-accent-soft), var(--dd-accent-soft));
+  background-image: linear-gradient(
+    color-mix(in srgb, var(--dd-ok) 7%, transparent),
+    color-mix(in srgb, var(--dd-ok) 7%, transparent)
+  );
 }
 
 :deep(.el-table .task-row-running > td:first-child) {
-  box-shadow: inset 3px 0 0 var(--dd-accent);
+  box-shadow: inset 3px 0 0 var(--dd-ok);
 }
 
 // 最近 20 次：底对齐的一排细柱，旧 → 新从左到右

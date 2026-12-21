@@ -71,6 +71,8 @@ const imageStyle = computed(() => {
   z-index: -1;
   overflow: hidden;
   pointer-events: none;
+  // 隔离背景层布局与绘制，避免主内容区切页动画连带触发整屏背景重绘
+  contain: strict;
   background: var(--dd-bg);
   transition: background-color 0.6s var(--dd-ease-standard);
 }

@@ -1,4 +1,3 @@
-import { nextTick } from 'vue'
 import { createRouter, createWebHistory } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { useAuthStore } from '@/stores/auth'
@@ -14,7 +13,6 @@ import {
   shouldWarmMonaco,
   warmMonaco,
 } from '@/utils/monacoWarmup'
-import { motionLevel } from '@/utils/motion'
 import { getCachedPanelTitle, loadPanelSettings } from '@/utils/panelSettings'
 
 const roleLevel: Record<string, number> = {
@@ -378,87 +376,9 @@ router.afterEach((to) => {
   document.title = title ? `${panelTitle} - ${title}` : panelTitle
 })
 
-// ============================================================================
-// 切页 View Transitions（v4.0，design §2.2）
-// ----------------------------------------------------------------------------
-// 时序：beforeResolve（所有守卫与懒加载的路由组件都已就绪，不会在过渡里等网络）→ startViewTransition 截旧画面 →
-//       在它的更新回调里放行导航 → afterEach + nextTick（新页面已经渲染进 DOM）→ 结束更新回调，浏览器截新画面做动画。
-// 过渡期间 <html> 挂 dd-vt-page：内容区（.route-shell）只在这时才有 view-transition-name: dd-main（styles/motion.scss），
-// 常驻命名会让它自成层叠上下文，把移动端原地渲染的弹窗关进去。
-// MainLayout 的 page-shell 进出场由 <html> 上的 dd-vt 类关掉（applyMotionPreference 维护），两套切页动画不叠加。
-//
-// 只在下面这些条件都满足时才做，否则照常切页（不支持的浏览器、关闭动效、首次进入、登录页进出都走老路）：
-//   - 浏览器支持 document.startViewTransition，页面在前台；
-//   - 动效档位是 rich（v4.0.2 起只有用户显式选「丰富」且没开流畅模式才是 rich）：整页截图动画在没开硬件加速的
-//     浏览器上一次切页要 300~400ms，其余档位走 MainLayout 的 page-shell 轻量淡入（≤150ms）；
-//   - 新旧路由都在主布局里（matched 长度 > 1，即 MainLayout 的子路由），且路径真的变了（只改 query 不算）。
-// 任何一步出意外都直接放行导航：宁可没有动画，也不能卡住切页。
-// ============================================================================
-let finishPageTransition: (() => void) | null = null
-// 递增序号防止快速连点切页时，前一次被中止过渡的 finished 回调提前删掉后一次的 dd-vt-page
-let pageVtSeq = 0
-
-router.beforeResolve((to, from) => {
-  if (
-    typeof document === 'undefined'
-    || typeof document.startViewTransition !== 'function'
-    || document.visibilityState === 'hidden'
-    || motionLevel() !== 'rich'
-    // 移动端 .route-shell 高度随内容自由伸展（可达 3000px+），高度差大的页面用 dd-main 过渡会拉伸变形并压住 sticky 顶栏
-    || window.matchMedia?.('(max-width: 768px)').matches
-    || from.matched.length < 2
-    || to.matched.length < 2
-    || to.path === from.path
-  ) {
-    return
-  }
-
-  // 上一次过渡还没收尾（极快的连续点击）：先把它结束掉，再开新的
-  finishPageTransition?.()
-  finishPageTransition = null
-
-  return new Promise<void>((allowNavigation) => {
-    const root = document.documentElement
-    const seq = ++pageVtSeq
-    root.classList.add('dd-vt-page')
-    let transition: ViewTransition
-    try {
-      transition = document.startViewTransition(() => new Promise<void>((domUpdated) => {
-        // 兜底：afterEach 万一没来（理论上不会，导航失败也会触发 afterEach），1.5 秒后自己结束，
-        // 不让页面一直停在「冻结截图」上
-        const timer = window.setTimeout(() => {
-          if (finishPageTransition === done) finishPageTransition = null
-          domUpdated()
-        }, 1500)
-        const done = () => {
-          window.clearTimeout(timer)
-          domUpdated()
-        }
-        finishPageTransition = done
-        allowNavigation()
-      }))
-    } catch {
-      if (pageVtSeq === seq) root.classList.remove('dd-vt-page')
-      allowNavigation()
-      return
-    }
-    const cleanup = () => {
-      if (pageVtSeq === seq) root.classList.remove('dd-vt-page')
-    }
-    transition.finished.then(cleanup, cleanup)
-    // 过渡被跳过（同时切了主题、页面切到后台）时 ready 会 reject，吞掉即可：更新回调照样会执行
-    transition.ready.catch(() => {})
-  })
-})
-
-router.afterEach(async () => {
-  const done = finishPageTransition
-  if (!done) return
-  finishPageTransition = null
-  // 等 Vue 把新路由渲染进 DOM 再让浏览器截新画面
-  await nextTick()
-  done()
-})
+// 切页动画已统一交由 MainLayout 的方向感知 GPU 合成过渡（page-shell-down / page-shell-up），
+// 不再在路由守卫里调用 document.startViewTransition：整屏截图会在组件挂载/激活期间冻结整个视口（连同侧栏），
+// 且快速连点切换时容易中止闪屏。切主题时的圆形扩散过渡仍由 utils/motion.ts 的 withThemeTransition 保留。
 
 // chunk 加载失败（多半是面板升级后浏览器手里还是旧页面，旧文件名已被删除）→ 自动刷新一次，并直接落到
 // 用户要去的那一页（#126，细节见 utils/chunkReload.ts）。

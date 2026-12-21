@@ -138,12 +138,60 @@ function badgeOf(item: PanelMenuItem) {
   return item.path ? badgesStore.menuBadges[item.path] : undefined
 }
 
+// 侧栏菜单顺序索引：切页时按目标页在左侧菜单中的上下位置决定进出场滑动方向，
+// 让内容区滑动与左侧滑动指示条形成统一的空间运动方向感。
+const routeOrderMap = computed(() => {
+  const map = new Map<string, number>()
+  let index = 0
+  for (const group of visibleGroups.value) {
+    for (const item of group.items) {
+      if (item.path) map.set(item.path, index++)
+    }
+  }
+  // 兜底：若当前角色菜单里未展示个人设置，仍将其放在侧栏底部顺序
+  if (!map.has('/profile')) {
+    map.set('/profile', index)
+  }
+  return map
+})
+
+function resolveRouteOrder(path: string): number | null {
+  const map = routeOrderMap.value
+  if (map.has(path)) return map.get(path)!
+  for (const [menuPath, index] of map.entries()) {
+    if (path.startsWith(`${menuPath}/`)) return index
+  }
+  return null
+}
+
+// 切页方向：down = 目标页在当前菜单下方（旧页上移退场、新页自下浮入）；up = 目标页在当前菜单上方
+const pageDirection = ref<'down' | 'up'>('down')
+const pageTransitionName = computed(() =>
+  pageDirection.value === 'up' ? 'page-shell-up' : 'page-shell-down'
+)
+const breadcrumbTransitionName = computed(() =>
+  pageDirection.value === 'up' ? 'crumb-up' : 'crumb-down'
+)
+
+// 在 Vue 渲染新路由组件之前同步计算切页方向，避免 <transition :name> 滞后一拍
+const removeDirectionGuard = router.beforeResolve((to, from) => {
+  if (!from.path || to.path === from.path) return
+  const fromIdx = resolveRouteOrder(from.path)
+  const toIdx = resolveRouteOrder(to.path)
+  if (fromIdx !== null && toIdx !== null && fromIdx !== toIdx) {
+    pageDirection.value = toIdx > fromIdx ? 'down' : 'up'
+  } else {
+    pageDirection.value = 'down'
+  }
+})
+
 // ==================== 侧栏当前项指示条 ====================
 // 一个绝对定位的元素，按当前项的 offsetTop / offsetHeight 用 --dd-spring 滑过去（design §3）。
 // 第一次定位不带过渡（否则每次进页面都从顶上滑下来），之后才打开过渡。
 const navRef = ref<HTMLElement | null>(null)
 const indicator = ref({ top: 0, height: 40, visible: false })
 const indicatorAnimated = ref(false)
+let indicatorRaf = 0
 
 function placeIndicator() {
   const nav = navRef.value
@@ -162,8 +210,17 @@ function placeIndicator() {
   }
 }
 
+// 合并同一帧内的多次对齐请求，避免切页期间反复读取 offsetTop / offsetHeight 触发强制同步回流
+function scheduleIndicatorPlacement() {
+  if (indicatorRaf) return
+  indicatorRaf = window.requestAnimationFrame(() => {
+    indicatorRaf = 0
+    placeIndicator()
+  })
+}
+
 watch([activeKey, isCollapsed, visibleGroups, isMobile, () => themeStore.density], () => {
-  void nextTick(placeIndicator)
+  void nextTick(scheduleIndicatorPlacement)
 })
 
 // 监听侧栏内容高度变化：例如用户在主题工坊开启「隐藏分组标题」自定义 CSS 后，
@@ -196,13 +253,23 @@ onMounted(() => {
     placeIndicator()
     const nav = navRef.value
     if (nav && typeof ResizeObserver !== 'undefined') {
-      navResizeObserver = new ResizeObserver(() => placeIndicator())
+      navResizeObserver = new ResizeObserver(() => scheduleIndicatorPlacement())
       navResizeObserver.observe(nav)
       nav.querySelectorAll<HTMLElement>('.nav-group').forEach((group) => navResizeObserver?.observe(group))
     }
     if (typeof MutationObserver !== 'undefined') {
-      // 主题工坊实时预览/保存自定义 CSS 会修改 <style id="dd-custom-css">，触发后补对齐一次指示条
-      navMutationObserver = new MutationObserver(() => window.requestAnimationFrame(placeIndicator))
+      // 只在主题工坊修改 <style id="dd-custom-css"> 时补对齐指示条；
+      // 过滤掉切页时的 <title> 更新和 Vite / Element Plus 懒加载样式注入，避免切页中反复强制回流掉帧
+      navMutationObserver = new MutationObserver((mutations) => {
+        const touchedCustomCss = mutations.some((mutation) => {
+          const targetEl = mutation.target instanceof Element ? mutation.target : mutation.target.parentElement
+          if (targetEl?.id === 'dd-custom-css') return true
+          return [...mutation.addedNodes, ...mutation.removedNodes].some(
+            (node) => node instanceof Element && node.id === 'dd-custom-css'
+          )
+        })
+        if (touchedCustomCss) scheduleIndicatorPlacement()
+      })
       navMutationObserver.observe(document.head, { childList: true, subtree: true, characterData: true })
     }
   })
@@ -218,6 +285,11 @@ onBeforeUnmount(() => {
   stopDesktopNotify = null
   stopEngineSwitchWarmup?.()
   stopEngineSwitchWarmup = null
+  removeDirectionGuard()
+  if (indicatorRaf) {
+    window.cancelAnimationFrame(indicatorRaf)
+    indicatorRaf = 0
+  }
   navResizeObserver?.disconnect()
   navResizeObserver = null
   navMutationObserver?.disconnect()
@@ -597,7 +669,9 @@ async function loadVersion() {
             <span class="breadcrumb-section">{{ breadcrumb.section }}</span>
             <template v-if="breadcrumb.title">
               <span class="breadcrumb-sep">›</span>
-              <span class="breadcrumb-current">{{ breadcrumb.title }}</span>
+              <Transition :name="breadcrumbTransitionName" mode="out-in">
+                <span :key="breadcrumb.title" class="breadcrumb-current">{{ breadcrumb.title }}</span>
+              </Transition>
             </template>
           </nav>
         </div>
@@ -718,7 +792,14 @@ async function loadVersion() {
       <main class="layout-main">
         <div class="route-shell">
           <router-view v-slot="{ Component, route: viewRoute }">
-            <transition name="page-shell">
+            <!-- 保留 .page-shell-enter-active / .page-shell-leave-active 基类契约：
+                 scrollToTop.ts 靠 :not(.page-shell-leave-active) 避开离场页，
+                 ScriptExecutionDialogs.vue 靠 .route-shell > .page-shell-enter-active:has(...) 跳过全屏调试窗切回时的进场动画 -->
+            <transition
+              name="page-shell"
+              :enter-active-class="`page-shell-enter-active ${pageTransitionName}-enter-active`"
+              :leave-active-class="`page-shell-leave-active ${pageTransitionName}-leave-active`"
+            >
               <keep-alive :max="routeCacheMax">
                 <component :is="Component" :key="viewRoute.name || viewRoute.path" />
               </keep-alive>
@@ -958,6 +1039,11 @@ html[data-dd-motion="rich"] .sidebar-logo:hover .logo-icon {
   display: inline-flex;
   width: 18px;
   height: 18px;
+  transition: transform var(--dd-motion-fast) var(--dd-spring-soft);
+}
+
+html[data-dd-motion="rich"] .nav-item.is-active .nav-icon {
+  transform: scale(1.07);
 }
 
 .nav-label {
@@ -983,13 +1069,14 @@ html[data-dd-motion="rich"] .sidebar-logo:hover .logo-icon {
   border-radius: var(--dd-nav-item-radius);
   background: var(--dd-nav-active-bg);
   pointer-events: none;
+  will-change: transform;
   transition: opacity 0.2s var(--dd-ease-standard);
 
-  // 第一次定位之后才带上弹簧，避免一进页面就从顶上滑下来
+  // 第一次定位之后才带上弹簧，避免一进页面就从顶上滑下来；时长收紧到 0.42s 与切页动画同频落位
   &.is-animated {
     transition:
-      transform 0.55s var(--dd-spring),
-      height 0.55s var(--dd-spring),
+      transform 0.42s var(--dd-spring),
+      height 0.42s var(--dd-spring),
       opacity 0.2s var(--dd-ease-standard);
   }
 
@@ -1287,6 +1374,7 @@ html[data-dd-motion="rich"] .sidebar-logo:hover .logo-icon {
 }
 
 .breadcrumb-current {
+  display: inline-block;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1294,6 +1382,36 @@ html[data-dd-motion="rich"] .sidebar-logo:hover .logo-icon {
   letter-spacing: 0.1px;
   color: var(--dd-text);
   font-weight: 600;
+}
+
+// 顶栏当前页标题跟随侧栏切换方向做轻盈微滑动
+.crumb-down-enter-active,
+.crumb-down-leave-active,
+.crumb-up-enter-active,
+.crumb-up-leave-active {
+  transition:
+    opacity var(--dd-motion-fast) var(--dd-ease-standard),
+    transform var(--dd-motion-fast) var(--dd-ease-decelerate);
+}
+
+.crumb-down-enter-from {
+  opacity: 0;
+  transform: translate3d(0, 6px, 0);
+}
+
+.crumb-down-leave-to {
+  opacity: 0;
+  transform: translate3d(0, -6px, 0);
+}
+
+.crumb-up-enter-from {
+  opacity: 0;
+  transform: translate3d(0, -6px, 0);
+}
+
+.crumb-up-leave-to {
+  opacity: 0;
+  transform: translate3d(0, 6px, 0);
 }
 
 .header-right {
@@ -1634,55 +1752,99 @@ html[data-dd-motion="rich"] .runcap-dot::after {
 }
 
 // ==================== Page transition ====================
-// 非丰富档（v4.0.2 起含默认的「跟随系统」）与不支持 View Transitions 时的切页动画；显式丰富档由 <html> 上的
-// dd-vt 类关掉、改走 View Transitions（styles/motion.scss）。克制档的时长由 motion.scss 收到 150ms / 100ms。
-// 切页：新页面淡入并从下方 8px 升起，旧页面纯淡出（#132，v3.2.8）。
-// 原来是 180ms + scale 0.992 + decelerate：那条曲线前段极陡，肉眼可见的变化只有头 50~70ms，
-// 0.992 的缩放在 1200px 宽的内容区上两边各只动约 5px，再叠上 80ms 的离场，观感接近瞬切。
-//   - 进场吃 --dd-motion-page-enter（280ms）+ emphasized。用位移不用缩放：缩放会让子元素在进场期间的
-//     getBoundingClientRect 失真，表格列宽、浮层定位这类按尺寸算的逻辑会算错。
-//   - 离场吃 --dd-motion-page-leave（120ms），纯淡出，被 z-index:1 的新页压在下面，不抢注意力。
-//   - 刻意不直接改 --dd-motion-page：它被十几个页面的 dd-*-rise-in 共用。
-// 仍然不用 out-in：旧页面绝对定位短暂淡出，新页面立即进入，避免先卸载旧页后等待新页导致白屏。
-// 仍然不用 filter: blur（整页 blur 是切页卡顿的主因）。
-.page-shell-enter-active {
+// 方向感知的纯 GPU 合成层切页动画（统一覆盖 rich 与 subtle 档，off 档由全局规则关闭）：
+//   - 不再对路由切页挂 View Transitions：避免 startViewTransition 截整屏冻结侧栏与画面，也彻底移除了 filter: blur；
+//   - 按左侧菜单上下顺序自动切换 down / up 两个方向，内容区与左侧滑动指示条运动方向完全一致；
+//   - 进场只用 opacity + translate3d（零 scale），确保表格列宽、ECharts、浮层在进场期间 getBoundingClientRect 精确无失真；
+//   - 进场不写 both/forwards，结束后 transform 自然清空，避免残留包含块困住页内未 teleport 的弹窗；
+//   - 离场页限定 height: 100% + overflow: hidden + contain: layout paint style，切 absolute 时不触发内部表格重排，
+//     并先快速微缩淡出清场；进场前 18% 保持低透明度，既消除双页透明叠影重影，又自然吸收页面激活首帧开销。
+.page-shell-down-enter-active,
+.page-shell-up-enter-active {
   position: relative;
   z-index: 1;
-  // 进场不写 both（同 global.scss 里弹窗那条约束）：动画收尾后 transform 自然清空，
-  // 页面根上残留的 transform 会成为页内 position:fixed 元素的包含块，没 teleport 的弹窗会跟着错位。
-  // 这里没有 delay，起点帧用不着 backwards 填充；终点帧与元素的自然状态一致，去掉 forwards 也不会闪。
-  animation: dd-page-shell-enter var(--dd-motion-page-enter) var(--dd-ease-emphasized);
   will-change: opacity, transform;
 }
 
-.page-shell-leave-active {
+.page-shell-down-enter-active {
+  animation: dd-page-enter-down var(--dd-page-enter-duration, 240ms) var(--dd-page-enter-ease, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+.page-shell-up-enter-active {
+  animation: dd-page-enter-up var(--dd-page-enter-duration, 240ms) var(--dd-page-enter-ease, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+.page-shell-down-leave-active,
+.page-shell-up-leave-active {
   position: absolute;
   inset: 0;
   z-index: 0;
   width: 100%;
+  height: 100%;
+  overflow: hidden;
+  contain: layout paint style;
+  transform-origin: center 24%;
   pointer-events: none;
-  // 离场必须留着 both：终点是 opacity 0，去掉 forwards 的话，Vue 摘掉节点前会闪回完全不透明一帧。
-  animation: dd-page-shell-leave var(--dd-motion-page-leave) var(--dd-ease-standard) both;
-  will-change: opacity;
+  will-change: opacity, transform;
 }
 
-@keyframes dd-page-shell-enter {
-  from {
+.page-shell-down-leave-active {
+  animation: dd-page-leave-down var(--dd-page-leave-duration, 110ms) var(--dd-page-leave-ease, cubic-bezier(0.4, 0, 1, 1)) both;
+}
+
+.page-shell-up-leave-active {
+  animation: dd-page-leave-up var(--dd-page-leave-duration, 110ms) var(--dd-page-leave-ease, cubic-bezier(0.4, 0, 1, 1)) both;
+}
+
+@keyframes dd-page-enter-down {
+  0% {
     opacity: 0;
-    transform: translate3d(0, 8px, 0);
+    transform: translate3d(0, var(--dd-page-enter-offset, 12px), 0);
   }
-  to {
+  18% {
+    opacity: 0.08;
+    transform: translate3d(0, calc(var(--dd-page-enter-offset, 12px) * 0.82), 0);
+  }
+  100% {
     opacity: 1;
-    transform: none;
+    transform: translate3d(0, 0, 0);
   }
 }
 
-@keyframes dd-page-shell-leave {
-  from {
+@keyframes dd-page-leave-down {
+  0% {
     opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
   }
-  to {
+  100% {
     opacity: 0;
+    transform: translate3d(0, calc(var(--dd-page-leave-offset, 8px) * -1), 0) scale(var(--dd-page-leave-scale, 0.994));
+  }
+}
+
+@keyframes dd-page-enter-up {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, calc(var(--dd-page-enter-offset, 12px) * -1), 0);
+  }
+  18% {
+    opacity: 0.08;
+    transform: translate3d(0, calc(var(--dd-page-enter-offset, 12px) * -0.82), 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes dd-page-leave-up {
+  0% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(0, var(--dd-page-leave-offset, 8px), 0) scale(var(--dd-page-leave-scale, 0.994));
   }
 }
 
@@ -1761,6 +1923,14 @@ html[data-dd-motion="rich"] .runcap-dot::after {
       min-height: 0;
       overflow: visible;
     }
+  }
+
+  // 移动端 .route-shell 随内容撑高，离场页不锁 height: 100% 和 contain，只固定在顶部自然淡出
+  .page-shell-down-leave-active,
+  .page-shell-up-leave-active {
+    bottom: auto;
+    height: auto;
+    contain: none;
   }
 
   // 面包屑只留当前页标题，给右侧按钮让位
