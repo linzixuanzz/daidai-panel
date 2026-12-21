@@ -1257,11 +1257,13 @@ export interface ListPreferences {
   tasks_view_all_hidden: boolean
   tasks_view_groups_hidden: boolean
   log_open_at_bottom: boolean   // v3.3.3，#147：打开已结束的日志时是否定位到底部
+  log_font_size: 'sm' | 'md' | 'lg' // v4.0.11，#203：日志查看器默认字号
 }
 export const TASKS_PAGE_SIZE_OPTIONS    // [10, 20, 50, 100]
 export const ENVS_PAGE_SIZE_OPTIONS     // ['20', '50', '100', 'all']
-export const LIST_PREFERENCES_DEFAULTS  // { tasks_page_size: 20, envs_page_size: '20', 两个 hidden: false, log_open_at_bottom: false }，Object.freeze
-export const LIST_PREFERENCE_KEYS       // 五个键，供遍历
+export const LOG_FONT_SIZE_OPTIONS      // ['sm', 'md', 'lg']
+export const LIST_PREFERENCES_DEFAULTS  // { tasks_page_size: 20, envs_page_size: '20', 两个 hidden: false, log_open_at_bottom: false, log_font_size: 'md' }，Object.freeze
+export const LIST_PREFERENCE_KEYS       // 六个键，供遍历
 export function parseListPreferenceWire(key, raw)                  // 校验「接口上的值」，口径与服务端白名单一致（类型不对也算非法）
 export function readListPreference(key): ListPreferences[K]        // 同步读本地缓存
 export function setListPreferences(patch: Partial<ListPreferences>): void  // 一次改多项，只发一次 PUT；写本机后发出去不管
@@ -1310,7 +1312,7 @@ export function resetListPreferencesCache(): void
 
 **写入**
 - 🔴 **所有写入必须经 `setListPreference(s)` 或 `saveListPreferences`**。验收 grep：
-  `dd:tasks:page_size|daidai-env-page-size|dd:tasks:view_(all|groups)_hidden|dd:log:open_at_bottom` 在 `web/src` 里只允许出现在 `listPreferences.ts`（v3.3.1 时零违例）。
+  `dd:tasks:page_size|daidai-env-page-size|dd:tasks:view_(all|groups)_hidden|dd:log:open_at_bottom|dd:log:font_size` 在 `web/src` 里只允许出现在 `listPreferences.ts`（零违例）。
   绕过它直接写 localStorage 的后果：改动只留在本机，下次加载被服务端的旧值静默改回去，不报错、构建全绿。
 - 两种写法，按「失败要不要让用户知道」选：
   - `setListPreferences(patch)`：**写本机 + 发出去不管**，给即改即生效的开关用（每页条数、个人设置「日志查看」）。
@@ -1377,8 +1379,13 @@ export function resetListPreferencesCache(): void
   点已选中的「停在开头」要是不写，APP 会一直停在底部，用户只能先切到底部再切回来。
   点击是用户的明确意图，不算「占坑」；「占坑」只针对挂载 / watch / ensure 这类没人动过也写默认值的程序化写入。
 
-**白名单要三处一起改**：`listPreferences.ts` 的类型与两个 OPTIONS、`server/handler/user_preference.go` 的
-`listTasksPageSizeValues` / `listEnvsPageSizeValues` 与 `listPreferences` 结构体。演示站 mock（`demo/adapter.ts`）从 `listPreferences.ts` 导入，不手抄。
+**日志默认字号（v4.0.11，#203，键 `log_font_size`）**
+- 默认 `'md'`（`sm: 12px` / `md: 13.5px`，移动端 `md: 12.5px` / `lg: 15px`）；本地缓存键 `dd:log:font_size`。
+- 写入点：`LogViewer.vue` 顶部字号切换按钮、`views/logs/index.vue` 详情弹窗头部字号切换按钮、`views/profile/index.vue`「日志查看」卡的「默认日志字号」分段按钮，三处均走 `setListPreference('log_font_size', ...)`。
+- 读取点：上述三处加 `LogFileBrowser.vue`（打开弹窗与 `onActivated` 时同步 `readListPreference('log_font_size')`），确保在任一入口切换后其它入口、刷新或换设备都自动同步。
+
+**白名单要三处一起改**：`listPreferences.ts` 的类型与三个 OPTIONS、`server/handler/user_preference.go` 的
+`listTasksPageSizeValues` / `listEnvsPageSizeValues` / `listLogFontSizeValues` 与 `listPreferences` 结构体。演示站 mock（`demo/adapter.ts`）从 `listPreferences.ts` 导入，不手抄。
 两边对不上的表现：多出来的档位 PUT 上去被 400、只在本机生效，换个浏览器就回到默认值。
 加一个新键时的清单：前端类型 / DEFAULTS / KEYS / STORAGE_KEYS；后端结构体字段与 `empty()` / merge / decode 各一行（**漏了 `empty()`，只带新键的 PUT 会 200 静默 no-op**）；
 `demo/adapter.ts` 的 `pickDemoListPreferences`（布尔键在那个循环里）；`api-docs/apiData.ts` 的 GET / PUT 条目（手写副本，没有测试守着）。

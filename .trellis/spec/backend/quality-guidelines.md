@@ -4469,6 +4469,8 @@ sample := defaultLinuxResourceSampler.current() // 有后台采样缓存直接�
   - `tasks_view_all_hidden` / `tasks_view_groups_hidden`：JSON bool，**不**兼容 `"on"` / `"off"`（新接口，没有历史客户端要照顾）；
   - `log_open_at_bottom`（v3.3.3，#147）：JSON bool，同上只收布尔。打开已结束的日志时是否定位到底部，面板网页与 APP 共用；
     没存过不下发，各端按自己的现状（网页顶部、APP 底部）。
+  - `log_font_size`（v4.0.11，#203）：JSON string，取 `"sm"` / `"md"` / `"lg"`（其它值或非字符串回 400）。日志查看器默认字号，面板网页与 APP 共用；
+    没存过不下发，客户端按 `"md"` 处理。
   - 组名还叫 `list`，但它装的是「列表页 / 日志查看等跟账户走的零散界面开关」。再有这类开关照样往这里加键，不另开组、不加列、不改备份。
     加键清单：结构体字段、`empty()`、`mergeListPreferences`、`decodeListPreferences` 各一处。🔴 漏了 `empty()`，只带新键的 PUT 会被判成空补丁、200 静默 no-op。
 - 常量：`editorPreferenceMaxBytes` / `listPreferenceMaxBytes`（都是 4KB）；包级锁 `preferenceWriteMu sync.Mutex`。
