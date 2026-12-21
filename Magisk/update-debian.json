@@ -1,6 +1,6 @@
 {
-  "version": "v4.0.10",
-  "versionCode": 40010,
-  "zipUrl": "https://github.com/linzixuanzz/daidai-panel/releases/download/v4.0.10/daidai-panel-magisk-debian-v4.0.10.zip",
-  "changelog": "https://raw.githubusercontent.com/linzixuanzz/daidai-panel/main/docs/release-notes/v4.0.10.md"
+  "version": "v4.0.11",
+  "versionCode": 40011,
+  "zipUrl": "https://github.com/linzixuanzz/daidai-panel/releases/download/v4.0.11/daidai-panel-magisk-debian-v4.0.11.zip",
+  "changelog": "https://raw.githubusercontent.com/linzixuanzz/daidai-panel/main/docs/release-notes/v4.0.11.md"
 }
