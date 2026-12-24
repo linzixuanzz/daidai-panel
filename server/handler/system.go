@@ -174,7 +174,8 @@ func (h *SystemHandler) Dashboard(c *gin.Context) {
 		yesterdayRow := countLogs("created_at >= ? AND created_at < ?", yesterday, today)
 		yesterdayLogs, yesterdaySuccess, yesterdayFailed, yesterdayAborted = yesterdayRow.Total, yesterdayRow.Success, yesterdayRow.Failed, yesterdayRow.Aborted
 
-		tx.Preload("Task").Order("created_at DESC").Limit(10).Find(&recentLogs)
+		// 最近 10 条不查日志正文：网页和 APP 都不用，而 10 条正文可能有几 MB
+		tx.Omit("Content").Preload("Task").Order("created_at DESC").Limit(10).Find(&recentLogs)
 
 		// 已经删掉的日志按天留在 task_log_daily_stats（键 YYYY-MM-DD），今日 / 昨日 / 按天都把它加回来，
 		// 趋势与卡片不再随日志清理变少。下界取 min(趋势第一天, 昨天)：range=1 时昨天不在趋势里，「昨日执行」卡片照样要加。
@@ -216,6 +217,7 @@ func (h *SystemHandler) Dashboard(c *gin.Context) {
 	recentData := make([]map[string]interface{}, len(recentLogs))
 	for i, l := range recentLogs {
 		recentData[i] = l.ToDict()
+		delete(recentData[i], "content")
 	}
 
 	response.Success(c, gin.H{

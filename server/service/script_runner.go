@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"daidai-panel/pkg/pathutil"
 )
@@ -653,21 +654,41 @@ func runSingleCommand(plan *CommandExecutionPlan, timeout int, envVars map[strin
 	totalSize := 0
 	truncated := false
 
+	forward := func(chunk string) {
+		if onOutput != nil {
+			onOutput(chunk)
+		}
+	}
+	flushLines := func() {}
+	if plan.Mode == commandModeConc {
+		// conc 的 onOutput 给每次回调加一个 [ENV#N] 前缀，这里把合并过的脚本输出还原成一次一行。
+		// 只处理脚本输出：下面「任务超时」这类面板提示以 \n 开头、整条只要一个前缀，不能拆，所以不放进 prefixedOutput 里做。
+		forward, flushLines = newLineOutput(forward)
+	}
+
 	emitChunk := func(chunk string) {
 		if truncated {
 			return
 		}
-		if totalSize >= maxLogSize {
-			truncated = true
-			msg := "\n[日志已截断，超过最大大小限制]"
-			if onOutput != nil {
-				onOutput(msg)
+		// 一块可能含多行：截断点仍按行算，写到「达到上限的那一行」为止，和逐行判断时一样
+		keep := len(chunk)
+		if room := maxLogSize - totalSize; room <= 0 {
+			keep = 0
+		} else if room < len(chunk) {
+			if end := terminalLineEnd(chunk[room-1:]); end > 0 {
+				keep = room - 1 + end
 			}
-			return
 		}
-		totalSize += len(chunk)
-		if onOutput != nil {
-			onOutput(chunk)
+		totalSize += keep
+		if keep > 0 {
+			forward(chunk[:keep])
+		}
+		if keep < len(chunk) {
+			truncated = true
+			flushLines()
+			if onOutput != nil {
+				onOutput("\n[日志已截断，超过最大大小限制]")
+			}
 		}
 	}
 
@@ -677,6 +698,7 @@ func runSingleCommand(plan *CommandExecutionPlan, timeout int, envVars map[strin
 	}
 
 	waitErr, timedOut, readErr := pumpAndWait(cmd, stdout, timeoutDuration, emitChunk)
+	flushLines()
 	cleanup()
 
 	returnCode := exitCodeFromWaitError(waitErr)
@@ -713,6 +735,7 @@ func runSingleCommand(plan *CommandExecutionPlan, timeout int, envVars map[strin
 	if readErr != nil && readErr != io.EOF && totalSize < maxLogSize && !truncated {
 		if !isBenignProcessPipeReadError(readErr) {
 			emitChunk(fmt.Sprintf("[读取脚本输出失败] %s\n", readErr.Error()))
+			flushLines()
 		}
 	}
 
@@ -817,40 +840,99 @@ func pumpAndWait(cmd *exec.Cmd, stdout io.Reader, timeout time.Duration, emit fu
 	}
 }
 
-// pumpTerminalChunks 按终端语义把输出切成块交给 emit：
-// \n 落一新行、\r\n 整对作为一个边界、裸 \r 也是边界（进度条覆盖当前行）。
-// 读到结尾时把残留的不完整块也发出去，返回终止读取的那个 error（正常结束是 io.EOF）。
+// terminalChunkLimit 是一次 emit 的最大字节数。
+const terminalChunkLimit = 32 * 1024
+
+// pumpTerminalChunks 按终端语义把输出交给 emit：\n、\r\n、裸 \r（进度条覆盖当前行）都是行边界，字节原样保留。
+//
+// 读缓冲里已经就绪的完整行合并成一块再发：输出几十万行的脚本，原来每行都要各写一遍实时日志、日志文件和订阅通道。
+// 实时性不变，也没有定时器：缓冲读空、下一次读可能阻塞之前，手里的完整行一定先发出去。
+// 所以一次 emit 可能是多行；要按行处理的调用方用 newLineOutput 还原成一次一行。
+// 超过 terminalChunkLimit 还没换行的超长行分段发，不切断 UTF-8 字符。
+// 读到结尾时把残留的不完整行也发出去，返回终止读取的那个 error（正常结束是 io.EOF）。
 func pumpTerminalChunks(reader *bufio.Reader, emit func(string)) error {
-	var chunkBuf strings.Builder
+	pending := make([]byte, 0, terminalChunkLimit)
 	for {
-		text, err := reader.ReadString('\n')
-		for i := 0; i < len(text); i++ {
-			chunkBuf.WriteByte(text[i])
-			if text[i] == '\r' {
-				// 兼容 Windows 风格 \r\n，整对一起作为一个边界发出。
-				if i+1 < len(text) && text[i+1] == '\n' {
-					chunkBuf.WriteByte(text[i+1])
-					i++
-				}
-				emit(chunkBuf.String())
-				chunkBuf.Reset()
-				continue
-			}
-			if text[i] == '\n' {
-				emit(chunkBuf.String())
-				chunkBuf.Reset()
-			}
-		}
-		if err != nil {
-			// 收尾：没有换行结束的最后一段也要发出去，否则脚本用 print(end='')
-			// 或者进度条结尾不带换行时，最后一块会被吞掉。
-			if chunkBuf.Len() > 0 {
-				emit(chunkBuf.String())
-				chunkBuf.Reset()
+		// 缓冲空时在这里阻塞等新数据；只有一个字节都没有时才会返回错误
+		if _, err := reader.Peek(1); err != nil {
+			// 收尾：脚本用 print(end='') 或进度条结尾不带换行时，最后一段也要发出去
+			if len(pending) > 0 {
+				emit(string(pending))
 			}
 			return err
 		}
+
+		// 旧内容里不会再有完整的行，只需从它最后一个字节（可能是待配对的 \r）开始找边界
+		from := max(len(pending)-1, 0)
+		data, _ := reader.Peek(min(reader.Buffered(), terminalChunkLimit-len(pending)))
+		pending = append(pending, data...)
+		_, _ = reader.Discard(len(data))
+
+		// 找最后一个完整行的结尾。末尾的裸 \r 不算：下一个字节可能是 \n，要等看到了才知道是不是 \r\n。
+		cut := 0
+		for i := len(pending) - 1; i >= from; i-- {
+			if pending[i] == '\n' || (pending[i] == '\r' && i+1 < len(pending)) {
+				cut = i + 1
+				break
+			}
+		}
+		if cut == 0 && len(pending) == terminalChunkLimit {
+			cut = len(pending)
+			if pending[cut-1] == '\r' {
+				cut--
+			} else {
+				for i := cut - 1; i >= cut-utf8.UTFMax; i-- {
+					if utf8.RuneStart(pending[i]) {
+						if !utf8.FullRune(pending[i:]) {
+							cut = i
+						}
+						break
+					}
+				}
+			}
+		}
+		if cut > 0 {
+			emit(string(pending[:cut]))
+			pending = append(pending[:0], pending[cut:]...)
+		}
 	}
+}
+
+// terminalLineEnd 返回第一行（含行尾的 \n / \r\n / 裸 \r）的长度，没有行边界时返回 0。
+func terminalLineEnd(text string) int {
+	i := strings.IndexAny(text, "\r\n")
+	if i < 0 {
+		return 0
+	}
+	if text[i] == '\r' && i+1 < len(text) && text[i+1] == '\n' {
+		return i + 2
+	}
+	return i + 1
+}
+
+// newLineOutput 把 pumpTerminalChunks 合并过的块还原成「一次回调一行」，给要逐行加前缀的调用方用。
+// 没有行边界的片段先攒着等下一块；输出结束后必须调用 flush，把没换行的最后一行发出去。
+func newLineOutput(emit func(string)) (feed func(string), flush func()) {
+	var partial strings.Builder
+	flush = func() {
+		if partial.Len() > 0 {
+			emit(partial.String())
+			partial.Reset()
+		}
+	}
+	feed = func(chunk string) {
+		for chunk != "" {
+			end := terminalLineEnd(chunk)
+			if end == 0 {
+				partial.WriteString(chunk)
+				return
+			}
+			partial.WriteString(chunk[:end])
+			flush()
+			chunk = chunk[end:]
+		}
+	}
+	return feed, flush
 }
 
 func exitCodeFromWaitError(err error) int {

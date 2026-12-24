@@ -16,9 +16,8 @@ func TestLogStreamManagerWriteKeepsExactBytes(t *testing.T) {
 	path := filepath.Join(dir, "task_1_测试", "run.log")
 
 	mgr := &LogStreamManager{
-		streams:   make(map[string]*os.File),
-		fileSizes: make(map[string]int64),
-		maxSize:   10 * 1024 * 1024,
+		streams: make(map[string]*logFileStream),
+		maxSize: 10 * 1024 * 1024,
 	}
 	defer mgr.CloseAll()
 
@@ -53,9 +52,8 @@ func TestLogStreamManagerWriteStopsAfterSizeLimitMarker(t *testing.T) {
 	path := filepath.Join(dir, "task_2", "run.log")
 
 	mgr := &LogStreamManager{
-		streams:   make(map[string]*os.File),
-		fileSizes: make(map[string]int64),
-		maxSize:   8,
+		streams: make(map[string]*logFileStream),
+		maxSize: 8,
 	}
 	defer mgr.CloseAll()
 

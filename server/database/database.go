@@ -53,6 +53,9 @@ func Init(cfg *config.DatabaseConfig) {
 	sqlDB.SetMaxIdleConns(1)
 
 	DB.Exec("PRAGMA journal_mode=WAL")
+	// WAL 下用 NORMAL：提交时不再每次都 fsync，只在 checkpoint 时刷盘，慢盘 / NAS 上写库明显变快。
+	// 取舍：整机断电可能丢最后几笔提交，但库不会损坏；面板自己崩溃、被 kill、容器重启都不丢数据。
+	DB.Exec("PRAGMA synchronous=NORMAL")
 	DB.Exec("PRAGMA busy_timeout=5000")
 	DB.Exec("PRAGMA foreign_keys=ON")
 

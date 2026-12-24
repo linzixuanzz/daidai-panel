@@ -42,9 +42,12 @@ func runSubscriptionInlineScript(sub *model.Subscription, rawScript, label, logP
 	}
 
 	emit("[执行" + label + "]")
-	err := RunInlineScript(script, workDir, buildSubscriptionHookEnv(sub, workDir), subscriptionHookTimeoutSeconds, func(line string) {
+	// 脚本输出可能多行合成一块回调，而这里每行都要带前缀，先还原成一次一行
+	onOutput, flushOutput := newLineOutput(func(line string) {
 		emit("[" + logPrefix + "] " + line)
 	})
+	err := RunInlineScript(script, workDir, buildSubscriptionHookEnv(sub, workDir), subscriptionHookTimeoutSeconds, onOutput)
+	flushOutput()
 	if err != nil {
 		return fmt.Errorf("执行%s失败: %w", label, err)
 	}

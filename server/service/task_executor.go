@@ -1091,7 +1091,9 @@ func (e *TaskExecutor) runTask(req *ExecutionRequest, taskLog *model.TaskLog, ti
 		})
 	}
 
-	if !e.halting() {
+	// 绝大多数用户没有全局 task_before.sh，先看一眼文件在不在，不在就不必建、删一遍采集用的临时目录
+	_, hookStatErr := os.Stat(filepath.Join(e.scriptsDir, "task_before.sh"))
+	if !e.halting() && !os.IsNotExist(hookStatErr) {
 		captureHookEnvExports(envVars, onOutput, func(hookEnv map[string]string) {
 			runHookScript("task_before.sh", e.scriptsDir, hookEnv, onOutput, onHookStart, plan.ScriptArgs...)
 			releaseHook()

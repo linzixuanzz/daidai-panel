@@ -472,6 +472,85 @@ func managedPythonVenvHealthyForVersion(venvDir, pythonVersion string) bool {
 	return err == nil && strings.Contains(strings.ToLower(string(out)), "pip")
 }
 
+// managedPythonVenvHealthTTL 是体检结果的最长有效期：指纹看不到的损坏（例如系统动态库没了）最多瞒这么久。
+var managedPythonVenvHealthTTL = 10 * time.Minute
+
+type managedPythonVenvHealthRecord struct {
+	fingerprint string
+	checkedAt   time.Time
+}
+
+// managedPythonVenvHealthRecords 记着体检通过时的指纹，键是「venv 目录|版本」，值是 managedPythonVenvHealthRecord。
+var managedPythonVenvHealthRecords sync.Map
+
+// managedPythonVenvHealthyCached 是带缓存的体检：完整体检每次要起 2 个子进程，占掉一个 Python 小任务的大半耗时。
+// 指纹和上次通过时一致、且没过期就直接算健康；只记通过的结果，不健康的每次都真查。
+func managedPythonVenvHealthyCached(venvDir, pythonVersion string) bool {
+	key := venvDir + "|" + pythonVersion
+	// 指纹在体检之前取：体检期间文件被换掉时，记下的是旧指纹，下次对不上就会重查。
+	fingerprint := managedPythonVenvFingerprint(venvDir)
+	if cached, ok := managedPythonVenvHealthRecords.Load(key); ok && fingerprint != "" {
+		record := cached.(managedPythonVenvHealthRecord)
+		if record.fingerprint == fingerprint && time.Since(record.checkedAt) < managedPythonVenvHealthTTL {
+			return true
+		}
+	}
+	if !managedPythonVenvHealthyForVersion(venvDir, pythonVersion) {
+		managedPythonVenvHealthRecords.Delete(key)
+		return false
+	}
+	if fingerprint != "" {
+		managedPythonVenvHealthRecords.Store(key, managedPythonVenvHealthRecord{fingerprint: fingerprint, checkedAt: time.Now()})
+	}
+	return true
+}
+
+// forgetManagedPythonVenvHealth 清掉某个 venv 的体检结果，修复 / 隔离 venv 之前调用。
+func forgetManagedPythonVenvHealth(venvDir string) {
+	managedPythonVenvHealthRecords.Range(func(key, _ any) bool {
+		if strings.HasPrefix(key.(string), venvDir+"|") {
+			managedPythonVenvHealthRecords.Delete(key)
+		}
+		return true
+	})
+}
+
+// managedPythonVenvFingerprint 把体检会用到的关键文件拼成指纹（路径 + 修改时间 + 大小），全是 stat，不起子进程。
+// 任何一项不存在都返回空串，表示不能走缓存、必须完整体检。
+func managedPythonVenvFingerprint(venvDir string) string {
+	pythonBin := resolveManagedPythonBinaryInVenv(venvDir)
+	pipBin := resolveManagedPipBinaryInVenv(venvDir)
+	sitePackages := findVenvSitePackages(venvDir)
+	if pythonBin == "" || pipBin == "" || sitePackages == "" {
+		return ""
+	}
+	// venv 里的 python 在类 Unix 上是软链，把最终指向也记进来，系统 Python 换了就对不上
+	pythonTarget, err := filepath.EvalSymlinks(pythonBin)
+	if err != nil {
+		return ""
+	}
+	pipPackage := filepath.Join(sitePackages, "pip")
+
+	var builder strings.Builder
+	for _, path := range []string{
+		venvDir,
+		resolveManagedVenvBin(venvDir),
+		filepath.Join(venvDir, "pyvenv.cfg"),
+		pythonBin,
+		pythonTarget,
+		pipBin,
+		pipPackage,
+		filepath.Join(pipPackage, "__init__.py"),
+	} {
+		info, err := os.Stat(path)
+		if err != nil {
+			return ""
+		}
+		fmt.Fprintf(&builder, "%s|%d|%d\n", path, info.ModTime().UnixNano(), info.Size())
+	}
+	return builder.String()
+}
+
 func managedPythonBinaryMatchesVersion(pythonBin, pythonVersion string) bool {
 	pythonVersion = NormalizePythonVersionOrDefault(pythonVersion)
 	cmd := exec.Command(pythonBin, "-c", "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')")
@@ -501,6 +580,7 @@ func resolveManagedPipBinaryInVenv(venvDir string) string {
 }
 
 func repairManagedPythonVenvPip(venvDir string) bool {
+	forgetManagedPythonVenvHealth(venvDir)
 	pythonBin := resolveManagedPythonBinaryInVenv(venvDir)
 	if pythonBin == "" {
 		return false
@@ -521,6 +601,7 @@ func quarantineManagedPythonVenv(venvDir string) {
 	if venvDir == "" {
 		return
 	}
+	forgetManagedPythonVenvHealth(venvDir)
 	if _, err := os.Stat(venvDir); err != nil {
 		return
 	}
@@ -740,9 +821,11 @@ func ensureManagedPythonVenv(syncCreate bool) bool {
 	return ensureManagedPythonVenvForVersion("", syncCreate)
 }
 
-// ensureManagedPythonVenvForVersion 每条返回 true 的路径，结尾都是一次通过的 managedPythonVenvHealthyForVersion。
-// 两个 ResolveManaged*BinaryForPythonVersion 与两个 createManagedPython* 靠这一点不再自己查第二遍（#158）：
-// 以后要给这里加缓存、「刚查过就直接返回 true」之类的捷径，必须同时改那四处，否则会把坏掉的 venv 里的 pip / python 交出去。
+// ensureManagedPythonVenvForVersion 每条返回 true 的路径，结尾都是一次通过的 managedPythonVenvHealthyCached：
+// 要么刚跑完一遍完整体检，要么 10 分钟内体检通过过、而且 venv 的关键文件（见 managedPythonVenvFingerprint）一个都没变。
+// 两个 ResolveManaged*BinaryForPythonVersion 与两个 createManagedPython* 靠这一点不再自己查第二遍（#158）。
+// v4.1.0 加体检缓存时四处都核对过：它们拿到 true 后都会重新解析一次可执行文件，而解析到的正是指纹里的那个 python / pip，
+// 文件被替换或删除时指纹先对不上、会重新体检，所以不会把坏掉的 venv 交出去。以后放宽指纹要重新核对这四处。
 func ensureManagedPythonVenvForVersion(pythonVersion string, syncCreate bool) bool {
 	pythonVersion = NormalizePythonVersionOrDefault(pythonVersion)
 	if !PythonVersionSupportedByCurrentRuntime(pythonVersion) {
@@ -757,7 +840,7 @@ func ensureManagedPythonVenvForVersion(pythonVersion string, syncCreate bool) bo
 	}
 
 	venvDir := ManagedPythonVenvDir(pythonVersion)
-	if managedPythonVenvHealthyForVersion(venvDir, pythonVersion) {
+	if managedPythonVenvHealthyCached(venvDir, pythonVersion) {
 		return true
 	}
 
@@ -771,12 +854,12 @@ func ensureManagedPythonVenvForVersion(pythonVersion string, syncCreate bool) bo
 
 	migrateLegacyManagedPythonVenvLocked()
 
-	if managedPythonVenvHealthyForVersion(venvDir, pythonVersion) {
+	if managedPythonVenvHealthyCached(venvDir, pythonVersion) {
 		return true
 	}
 
 	if info, err := os.Stat(resolveManagedVenvBin(venvDir)); err == nil && info.IsDir() {
-		if repairManagedPythonVenvPip(venvDir) && managedPythonVenvHealthyForVersion(venvDir, pythonVersion) {
+		if repairManagedPythonVenvPip(venvDir) && managedPythonVenvHealthyCached(venvDir, pythonVersion) {
 			log.Printf("managed python venv pip repaired at %s", venvDir)
 			return true
 		}
@@ -798,11 +881,11 @@ func ensureManagedPythonVenvForVersion(pythonVersion string, syncCreate bool) bo
 		cmd.Env = appendPythonBootstrapEnv(SanitizePipEnv(os.Environ()))
 		out, runErr := cmd.CombinedOutput()
 		if runErr == nil {
-			if managedPythonVenvHealthyForVersion(venvDir, pythonVersion) {
+			if managedPythonVenvHealthyCached(venvDir, pythonVersion) {
 				log.Printf("managed python %s venv created at %s using %s", pythonVersion, venvDir, candidate.binary)
 				return true
 			}
-			if repairManagedPythonVenvPip(venvDir) && managedPythonVenvHealthyForVersion(venvDir, pythonVersion) {
+			if repairManagedPythonVenvPip(venvDir) && managedPythonVenvHealthyCached(venvDir, pythonVersion) {
 				log.Printf("managed python %s venv created and pip repaired at %s using %s", pythonVersion, venvDir, candidate.binary)
 				return true
 			}
@@ -886,7 +969,7 @@ func ResolveManagedPipBinaryForPythonVersion(pythonVersion string) string {
 	if !PythonVersionSupportedByCurrentRuntime(pythonVersion) {
 		return ""
 	}
-	// Ensure 返回 true 时刚做过一遍通过的健康检查（或刚建好 / 修好 venv，结尾同样查过一遍），这里不再自己查第二遍：
+	// Ensure 返回 true 时健康检查是通过的（刚查过，或 10 分钟内查过且关键文件没变），这里不再自己查第二遍：
 	// 每查一遍要起 2 个子进程（python -c 核对版本 + pip --version），慢 NAS 上一个就几秒（#158）。
 	// 返回 false（venv 建不出来也修不好）时照旧返回空，由调用方走各自原有的回退（系统 pip、venv 里残留的 pip）。
 	if !EnsureManagedPythonVenvForVersion(pythonVersion) {
@@ -922,7 +1005,7 @@ func createManagedPythonCommand(scriptPath string, scriptArgs []string, workDir 
 	runtimePaths = currentManagedRuntimePathsForPythonVersion(pythonVersion)
 	pythonBin := ""
 	if venvReady {
-		// Ensure 返回 true 时，它的健康检查刚用 python -c 核对过 venv 里这个解释器（resolveManagedPythonBinaryInVenv 找到的同一个文件）的版本，
+		// Ensure 返回 true 时，它的健康检查用 python -c 核对过 venv 里这个解释器（resolveManagedPythonBinaryInVenv 找到的同一个文件，走缓存时指纹没变）的版本，
 		// 直接用，不再进下面的候选循环多起一次 python -c（#158）。
 		pythonBin = resolveManagedPythonBinaryInVenv(ManagedPythonVenvDir(pythonVersion))
 	}
@@ -1832,6 +1915,23 @@ func findVenvSitePackages(venvDir string) string {
 	return ""
 }
 
+// managedNodeModulesLink 是面板建的一个 node_modules 链接，refs 是正在用它的执行数。
+// target 是建好后读到的链接目标，用来认出「还是不是我建的那个」：不能用 os.SameFile，
+// Linux 会把刚删掉的链接的 inode 立刻分给新建的目录，用户自己的目录会被误认成面板的链接。
+type managedNodeModulesLink struct {
+	target string
+	refs   int
+}
+
+var (
+	managedNodeModulesLinksMu sync.Mutex
+	managedNodeModulesLinks   = map[string]*managedNodeModulesLink{}
+)
+
+// ensureManagedNodeModulesAccess 在工作目录下临时建一个指向托管依赖目录的 node_modules 链接，返回用完后的清理函数。
+// 同一个目录里的多个任务共用一个链接、按使用者计数，最后一个用完才删：
+// 以前谁建的谁一结束就删，同目录里还在跑的其它任务会突然找不到模块。
+// 用户自带的 node_modules（不在登记里、或者不再是面板建的那个）一律不碰。
 func ensureManagedNodeModulesAccess(workDir, nodeModules string) func() {
 	workDir = strings.TrimSpace(workDir)
 	nodeModules = strings.TrimSpace(nodeModules)
@@ -1843,17 +1943,63 @@ func ensureManagedNodeModulesAccess(workDir, nodeModules string) func() {
 		return func() {}
 	}
 
+	// 同一个目录可能有不同写法（软链、Windows 大小写），先归一，免得各记各的账
+	if resolved, err := filepath.EvalSymlinks(workDir); err == nil {
+		workDir = resolved
+	}
+	if abs, err := filepath.Abs(workDir); err == nil {
+		workDir = abs
+	}
 	linkPath := filepath.Join(workDir, "node_modules")
-	if _, err := os.Lstat(linkPath); err == nil || !os.IsNotExist(err) {
-		return func() {}
-	}
 
-	if err := createManagedDirectoryLink(nodeModules, linkPath); err != nil {
-		return func() {}
-	}
+	managedNodeModulesLinksMu.Lock()
+	defer managedNodeModulesLinksMu.Unlock()
 
+	link := managedNodeModulesLinks[linkPath]
+	if _, err := os.Lstat(linkPath); err == nil {
+		if link == nil {
+			return func() {}
+		}
+		if target, err := os.Readlink(linkPath); err != nil || target != link.target {
+			return func() {}
+		}
+	} else {
+		if !os.IsNotExist(err) {
+			return func() {}
+		}
+		if err := createManagedDirectoryLink(nodeModules, linkPath); err != nil {
+			return func() {}
+		}
+		target, err := os.Readlink(linkPath)
+		if err != nil {
+			_ = os.Remove(linkPath)
+			return func() {}
+		}
+		if link == nil {
+			link = &managedNodeModulesLink{}
+			managedNodeModulesLinks[linkPath] = link
+		}
+		// link 已登记却走到这里，是链接被脚本中途删了：重建后更新目标，原来的使用者继续算数
+		link.target = target
+	}
+	link.refs++
+
+	var once sync.Once
 	return func() {
-		_ = os.Remove(linkPath)
+		once.Do(func() {
+			managedNodeModulesLinksMu.Lock()
+			defer managedNodeModulesLinksMu.Unlock()
+
+			link.refs--
+			if link.refs > 0 {
+				return
+			}
+			delete(managedNodeModulesLinks, linkPath)
+			// 运行中被脚本换成了自己的 node_modules（例如执行了 npm install）时不能删
+			if target, err := os.Readlink(linkPath); err == nil && target == link.target {
+				_ = os.Remove(linkPath)
+			}
+		})
 	}
 }
 

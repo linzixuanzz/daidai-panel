@@ -111,14 +111,23 @@ func (h *LogHandler) List(c *gin.Context) {
 	query.Count(&total)
 
 	var logs []model.TaskLog
-	query.Select("task_logs.*").
-		Preload("Task").
+	// with_content=0：列表不需要正文时连查都不查（一页 20 条的正文可能有几 MB）。不传时照旧返回 content。
+	withContent := c.Query("with_content") != "0"
+	if withContent {
+		query = query.Select("task_logs.*")
+	} else {
+		query = query.Omit("Content")
+	}
+	query.Preload("Task").
 		Order("task_logs.started_at DESC").
 		Offset((page - 1) * pageSize).Limit(pageSize).Find(&logs)
 
 	data := make([]map[string]interface{}, len(logs))
 	for i, l := range logs {
 		data[i] = l.ToDict()
+		if !withContent {
+			delete(data[i], "content")
+		}
 	}
 
 	response.Paginated(c, data, total, page, pageSize)
@@ -149,14 +158,13 @@ func (h *LogHandler) Stream(c *gin.Context) {
 	tl := mgr.FindByTaskID(uint(taskID))
 
 	if tl != nil {
-		history, _ := tl.ReadAll()
+		// 历史和订阅必须一次取到：先读历史再订阅，中间写入的内容会漏掉。
+		history, sub := tl.SubscribeWithHistory()
+		defer tl.Unsubscribe(sub)
 		if len(history) > 0 {
 			writeSSEData(c.Writer, string(history))
 			c.Writer.Flush()
 		}
-
-		sub := tl.Subscribe()
-		defer tl.Unsubscribe(sub)
 
 		// 这条流只在连上时过一次 JWTAuth，而执行日志流能一直推到任务结束，所以每个心跳周期要复查一次撤销。
 		// 心跳用固定周期的 ticker，不再是「静默满 30s 才发」：复查挂在心跳上，一直有输出的任务

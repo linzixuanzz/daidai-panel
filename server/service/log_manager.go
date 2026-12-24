@@ -14,17 +14,26 @@ import (
 	"daidai-panel/pkg/pathutil"
 )
 
+// logFileStream 是一个正在写的日志文件，mu 保护下面三个字段与实际写入。
+type logFileStream struct {
+	mu     sync.Mutex
+	file   *os.File
+	size   int64
+	closed bool
+}
+
+// LogStreamManager 管理正在写的任务日志文件。
+// mu 只管 streams 这张表，写盘用每个文件自己的锁：一个任务写慢盘时，不会卡住其它任务的日志写入。
+// 加锁顺序固定为先文件锁、后 mu；拿着 mu 时不许去等文件锁。
 type LogStreamManager struct {
-	mu        sync.Mutex
-	streams   map[string]*os.File
-	fileSizes map[string]int64
-	maxSize   int64
+	mu      sync.Mutex
+	streams map[string]*logFileStream
+	maxSize int64
 }
 
 var logStreamMgr = &LogStreamManager{
-	streams:   make(map[string]*os.File),
-	fileSizes: make(map[string]int64),
-	maxSize:   10 * 1024 * 1024,
+	streams: make(map[string]*logFileStream),
+	maxSize: 10 * 1024 * 1024,
 }
 
 func GetLogStreamManager() *LogStreamManager {
@@ -32,35 +41,47 @@ func GetLogStreamManager() *LogStreamManager {
 }
 
 func (m *LogStreamManager) Write(filePath, data string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	var stream *logFileStream
+	for {
+		m.mu.Lock()
+		stream = m.streams[filePath]
+		if stream == nil {
+			stream = &logFileStream{}
+			m.streams[filePath] = stream
+		}
+		m.mu.Unlock()
 
-	f, exists := m.streams[filePath]
-	if !exists {
-		dir := filepath.Dir(filePath)
-		os.MkdirAll(dir, 0755)
+		stream.mu.Lock()
+		if !stream.closed {
+			break
+		}
+		// 等锁期间这个文件刚被 CloseStream 关掉并摘除：重新取一个，和原来「关闭后再写会重新打开」一致
+		stream.mu.Unlock()
+	}
+	defer stream.mu.Unlock()
 
-		var err error
-		f, err = os.OpenFile(filePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	if stream.file == nil {
+		os.MkdirAll(filepath.Dir(filePath), 0755)
+
+		f, err := os.OpenFile(filePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 		if err != nil {
+			m.closeLocked(filePath, stream)
 			return err
 		}
-		m.streams[filePath] = f
-		m.fileSizes[filePath] = 0
+		stream.file = f
 	}
 
-	if m.fileSizes[filePath] >= m.maxSize {
+	if stream.size >= m.maxSize {
 		return nil
 	}
 
-	n, err := f.WriteString(data)
+	n, err := stream.file.WriteString(data)
 	if err != nil {
 		return err
 	}
 	// 【为什么这里不再 f.Sync()】
-	// 原来每写一个输出片段就 fsync 一次，而这一整段是持着【全局】 m.mu 的：
-	// 一个输出两万行的脚本 = 两万次串行 fsync 压在脚本输出的同步路径上，
-	// 期间所有并发任务的日志写入都要排队等这把锁，慢盘上能把整个面板拖成龟速。
+	// 原来每写一个输出片段就 fsync 一次：一个输出两万行的脚本 = 两万次串行 fsync
+	// 压在脚本输出的同步路径上，慢盘上能把任务拖成龟速。
 	//
 	// 去掉它是安全的：WriteString 走的是 write(2)，数据写完就已经在内核页缓存里，
 	// 面板进程自己 panic、被 kill、容器重启都不会丢，只有【整机断电】才可能丢尾巴 ——
@@ -70,35 +91,54 @@ func (m *LogStreamManager) Write(filePath, data string) error {
 	// 文件已经完整关闭，之后再去读文件拿到的内容是全的。
 	//
 	// O_APPEND 与「超限写一次可见标记后停写」的语义都保持原样，只去掉 fsync。
-	m.fileSizes[filePath] += int64(n)
+	stream.size += int64(n)
 
-	if m.fileSizes[filePath] >= m.maxSize {
-		f.WriteString("\n[日志文件已达到大小限制，停止写入]")
+	if stream.size >= m.maxSize {
+		stream.file.WriteString("\n[日志文件已达到大小限制，停止写入]")
 	}
 
 	return nil
 }
 
+// closeLocked 关文件并从表里摘掉，调用方必须已持有 stream.mu。
+// 先关文件再摘除：IsStreamOpen 返回 false 时文件一定已经写完、关好，可以放心删。
+func (m *LogStreamManager) closeLocked(filePath string, stream *logFileStream) {
+	if stream.closed {
+		return
+	}
+	stream.closed = true
+	if stream.file != nil {
+		stream.file.Close()
+	}
+	m.mu.Lock()
+	delete(m.streams, filePath)
+	m.mu.Unlock()
+}
+
 func (m *LogStreamManager) CloseStream(filePath string) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if f, ok := m.streams[filePath]; ok {
-		f.Close()
-		delete(m.streams, filePath)
-		delete(m.fileSizes, filePath)
+	stream := m.streams[filePath]
+	m.mu.Unlock()
+	if stream == nil {
+		return
 	}
+
+	stream.mu.Lock()
+	defer stream.mu.Unlock()
+	m.closeLocked(filePath, stream)
 }
 
 func (m *LogStreamManager) CloseAll() {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	for _, f := range m.streams {
-		f.Close()
+	paths := make([]string, 0, len(m.streams))
+	for path := range m.streams {
+		paths = append(paths, path)
 	}
-	m.streams = make(map[string]*os.File)
-	m.fileSizes = make(map[string]int64)
+	m.mu.Unlock()
+
+	for _, path := range paths {
+		m.CloseStream(path)
+	}
 }
 
 func GetLogPath(taskID uint, logDir string) string {

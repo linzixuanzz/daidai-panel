@@ -54,8 +54,10 @@ func InitSchedulerV2() {
 		WorkerCount: workerCount,
 		// worker 会阻塞到任务执行结束，队列积压概率显著上升；
 		// 队列容量与并发数解耦，取固定的较大值，避免正常波动就把请求丢掉。
-		QueueSize:    1000,
-		RateInterval: 200 * time.Millisecond,
+		QueueSize: 1000,
+		// 相邻两个任务的启动间隔。整点常有一批任务同时触发，200ms 时第 20 个要多等 4 秒；
+		// 同时在跑的数量由 WorkerCount 限制，与这个间隔无关。
+		RateInterval: 50 * time.Millisecond,
 	}
 
 	globalScheduler = NewSchedulerV2(cfg, globalExecutor)

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"sync"
 	"unicode/utf8"
 )
@@ -20,6 +21,7 @@ type TinyLog struct {
 	subLock     sync.RWMutex
 	remainder   []byte
 	closed      bool
+	compressed  string // Close 压缩好的完整日志，收口后才来订阅的从这里还原历史
 	mu          sync.Mutex
 }
 
@@ -113,13 +115,29 @@ func (l *TinyLog) broadcast(data []byte) {
 	}
 }
 
-func (l *TinyLog) Subscribe() chan []byte {
-	l.subLock.Lock()
-	defer l.subLock.Unlock()
+// SubscribeWithHistory 一次取到「到目前为止的全部内容」和「之后新写入内容」的订阅通道。
+// 两步都在写入锁里完成：分开做的话，读完历史、还没订阅上的那一瞬间写入的内容两边都收不到。
+// 被切断、还没落盘的半个 UTF-8 字符不在历史里，会随下一次写入从通道里出来，不漏不重。
+// 日志已经收口时返回完整日志和一个关闭了的通道，调用方发完历史就按「已结束」处理，不会一直等。
+// 这时历史不能给空：大日志压缩要一会儿，期间打开日志的人都排在锁上，网页执行日志详情和 APP 日志页收到结束后不会重拉正文。
+func (l *TinyLog) SubscribeWithHistory() ([]byte, chan []byte) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 
 	ch := make(chan []byte, 100)
+	if l.closed {
+		close(ch)
+		history, _ := DecompressFromBase64(l.compressed)
+		return []byte(history), ch
+	}
+
+	l.writer.Flush()
+	history, _ := os.ReadFile(l.file.Name())
+
+	l.subLock.Lock()
 	l.subscribers = append(l.subscribers, ch)
-	return ch
+	l.subLock.Unlock()
+	return history, ch
 }
 
 func (l *TinyLog) Unsubscribe(ch chan []byte) {
@@ -205,24 +223,31 @@ func (l *TinyLog) Close() (string, error) {
 	l.subscribers = nil
 	l.subLock.Unlock()
 
-	content, err := os.ReadFile(l.file.Name())
-	if err != nil {
+	defer func() {
+		l.file.Close()
+		os.Remove(l.file.Name())
+	}()
+
+	// 边读边压：文件 → zlib → base64，内存里只有压缩后的结果，不再整份读进来（日志可能有几十 MB）。
+	// 格式不变：标准 zlib 流再做标准 base64，DecompressFromBase64 与 APP 端照旧能解。
+	if _, err := l.file.Seek(0, io.SeekStart); err != nil {
 		return "", err
 	}
-
-	l.file.Close()
-	os.Remove(l.file.Name())
-
-	compressed := compressToBase64(content)
-	return compressed, nil
-}
-
-func compressToBase64(data []byte) string {
-	var buf bytes.Buffer
-	w := zlib.NewWriter(&buf)
-	w.Write(data)
-	w.Close()
-	return base64.StdEncoding.EncodeToString(buf.Bytes())
+	var encoded strings.Builder
+	encoder := base64.NewEncoder(base64.StdEncoding, &encoded)
+	compressor := zlib.NewWriter(encoder)
+	if _, err := io.Copy(compressor, l.file); err != nil {
+		return "", err
+	}
+	// 先收 zlib 再收 base64，顺序反了会丢掉结尾
+	if err := compressor.Close(); err != nil {
+		return "", err
+	}
+	if err := encoder.Close(); err != nil {
+		return "", err
+	}
+	l.compressed = encoded.String()
+	return l.compressed, nil
 }
 
 func DecompressFromBase64(encoded string) (string, error) {
