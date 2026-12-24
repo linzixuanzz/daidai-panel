@@ -5038,12 +5038,15 @@ cmd, err = buildLinuxDependencyInstallCommandFunc(dep.Name)
 - **venv 损坏时照样能发现并重建**（快路径不能丢掉这条，v3.3.6）：直接列失败 → 老路 `NewPipCommandForPythonVersion` → `ResolveManagedPipBinaryForPythonVersion` → `EnsureManagedPythonVenvForVersion` 做健康检查，
   坏了先修 pip，修不好挪成 `<venv>.broken-<时间>` 再重建（重建时 Ensure 自己打 `managed python … venv created …` 一类日志，这里不另打）→ 在新 venv 上再列一次。
   快路径只要求「pip 跑得起来」、不核对 venv 里 python 的小版本：小版本对不上时 pip 装在带版本号的 `lib/pythonX.Y/site-packages` 里会导入失败，直接列失败，照样走到这一步。
-- 🔴 **I7：`ensureManagedPythonVenvForVersion` 每条返回 true 的路径，结尾都是一次通过的 `managedPythonVenvHealthyForVersion`**（v3.3.6，`runtime_exec.go` 函数头有同义注释）：
+- 🔴 **I7：`ensureManagedPythonVenvForVersion` 每条返回 true 的路径，结尾都是一次通过的 `managedPythonVenvHealthyCached`**（v3.3.6 立，v4.1.0 起带缓存，`runtime_exec.go` 函数头有同义注释）：
+  要么刚跑完一遍完整体检（`managedPythonVenvHealthyForVersion`，2 个子进程），要么 `managedPythonVenvHealthTTL`（10 分钟）内体检通过过、且 `managedPythonVenvFingerprint` 一点没变（0 个子进程）。
+  指纹是 venv 目录、bin 目录、`pyvenv.cfg`、python 及其软链目标、pip、`site-packages/pip` 与其 `__init__.py` 的路径 + mtime + 大小；缺任何一项就不走缓存。只缓存「健康」，修 pip / 隔离 venv 前先清缓存。
+  代价：指纹看不到的损坏（如系统动态库没了）最多瞒 10 分钟。
   首查通过、加锁后复查通过、修好 pip 后查过、新建后查过、新建并修好 pip 后查过，五条都是；返回 false 的是版本不支持、没有数据目录、`syncCreate=false`（只起后台协程去建）、建不出也修不好。
   - 两个 `ResolveManaged{Pip,Python}BinaryForPythonVersion` 靠它不再自己查第二遍（每查一遍 2 个子进程：`python -c` 核对版本 + `pip --version`）：Ensure 为 true 时直接返回 `resolveManaged{Pip,Python}BinaryInVenv(ManagedPythonVenvDir(v))`，为 false 时返回空串，由调用方走各自原有的回退。
   - 两个 `createManagedPython*` 同理：Ensure 为 true 时直接用 `resolveManagedPythonBinaryInVenv(...)`（健康检查核对版本用的就是这个文件），不再进候选循环、不再起那次 `managedPythonBinaryMatchesVersion`；
     为 false 或取不到时，原候选循环（托管 venv、Windows 常见安装目录、PATH，逐个核对版本）一字不改。每次起 Python 任务的辅助子进程因此 4 → 3 个。
-  - 以后给 Ensure 加缓存、「刚查过就直接返回 true」之类的捷径，**必须同时改这四处**，否则会把坏掉的 venv 里的 pip / python 交出去。
+  - 这四处拿到 true 后重新解析到的 python / pip 就是指纹里的那两个文件，所以缓存对它们安全。以后放宽指纹、延长有效期，或让这四处改用别的文件，**必须重新核对这四处**，否则会把坏掉的 venv 里的 pip / python 交出去。
 - **Node.js / Linux** 照旧逐条 `dependencyInstalledFunc`（只 stat 目录 / 起一个 dpkg-query 或 apk，本来就便宜）。
 - **两类 `[启动校验]` 日志行**（标准库 `log`，进面板日志）：
   - 列举失败，每个版本一行：`[启动校验] 列举 Python <版本> 已安装的包失败，该版本依赖改为逐条校验：<原因>`。
@@ -5081,7 +5084,7 @@ cmd, err = buildLinuxDependencyInstallCommandFunc(dep.Name)
   把规范名判定塞进 `DependencyInstalledForPythonVersion`（恢复备份跟着改语义）；用例建了 Python 记录却不给 `pythonInstalledPackagesFunc` 打桩。
 - Bad：stale 轮也一律按主包查快照（v3.3.5 第二波的写法）—— 恢复备份装到一半的 `requests==2.31.0` 被记成已安装、不再续装，排队中一步没执行的 `PyYAML==6.0` 也被记成已安装。
 - Bad：直接列失败就返回、不回退老路 —— 坏掉的 venv 不会被健康检查发现、也不会重建，这个版本白白退回逐条校验。
-- Bad：给 `ensureManagedPythonVenvForVersion` 加「刚查过就返回 true」的捷径，却不改两个 Resolve 与两个 `createManagedPython*`（违反 I7）—— 坏 venv 里的 pip / python 被直接交出去。
+- Bad：体检缓存只看时间、不比对指纹，或从指纹里去掉 python / pip，却不核对两个 Resolve 与两个 `createManagedPython*`（违反 I7）—— 坏 venv 里的 pip / python 被直接交出去。
 
 ### 6. Tests Required
 

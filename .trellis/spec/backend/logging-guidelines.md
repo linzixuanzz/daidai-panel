@@ -188,6 +188,11 @@ tail := make([]string, 0, lines) // total == 0 时也非 nil，序列化成 []
 
 ### 3. Contracts
 - `OnOutputFunc` 传递的是原始输出片段，不保证一定是完整一行。
+- **一次回调可能是多行**（v4.1.0）：`pumpTerminalChunks` 把已就绪的完整行合并成一块（≤ 32KB，不切断 UTF-8 与 `\r\n`），读到阻塞前一定先发出，不用定时器。
+  要逐行处理（如每行加前缀）的调用方用 `newLineOutput` 还原，输出结束后必须调一次 `flush`；conc 与订阅钩子就是这样做的。`maxLogSize` 截断仍按行算。
+- **先取历史再订阅必须用 `TinyLog.SubscribeWithHistory()`**（v4.1.0，取代 `Subscribe`）：两步在同一把写入锁里完成，不漏不重；锁顺序固定 `mu` → `subLock`。
+  日志已收口时返回完整历史 + 已关闭的通道：历史不能给空，网页执行日志详情和 APP 日志页收到 `done:finished` 后不会重拉正文。
+- **`GET /logs?with_content=0`**（v4.1.0）：不查、不返回 `content` 键；不传照旧返回（APP 与 Open API 在用）。`/system/dashboard` 的 `recent_logs` 一律不带 `content`。
 - 片段内允许出现三种边界:
   - `\n`: 正常换行
   - `\r\n`: Windows 风格换行
