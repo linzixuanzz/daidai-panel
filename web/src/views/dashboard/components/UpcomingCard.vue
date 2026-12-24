@@ -41,10 +41,14 @@ let timer: ReturnType<typeof setInterval> | null = null
 
 const hover = ref<{ x: number; y: number; minute: number } | null>(null)
 
+/** 最近一次请求。首次进入时仪表盘挑默认任务也要这份数据，直接等它，不再另发一次 */
+let latestRequest: Promise<TaskUpcoming> | null = null
+
 async function refresh() {
   loading.value = true
   try {
-    data.value = await taskApi.upcoming(24)
+    latestRequest = taskApi.upcoming(24)
+    data.value = await latestRequest
     failed.value = false
   } catch {
     // 拉取失败保留上一次的图，只在从来没拿到过时显示失败提示
@@ -54,7 +58,7 @@ async function refresh() {
   }
 }
 
-defineExpose({ refresh })
+defineExpose({ refresh, getLatestRequest: () => latestRequest })
 
 /** 连续失败的任务 id（调度点画红色）。用 allItems：已读只是「不再提醒」，任务仍在连续失败，红点不受影响（#186） */
 const failingIds = computed(() => {

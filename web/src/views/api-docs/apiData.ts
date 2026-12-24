@@ -1316,6 +1316,7 @@ panel.add_or_update_env(
           { name: 'keyword', type: 'string', description: '按任务名称模糊匹配（子串包含，不是通配符）', example: '签到' },
           { name: 'page', type: 'integer', description: '页码', example: '1' },
           { name: 'page_size', type: 'integer', description: '每页数量，最大 100，超出或非法时按 20 处理', example: '20' },
+          { name: 'with_content', type: 'integer', description: '是否返回日志正文 content，自 v4.1.0 起提供。默认返回；传 0 时不返回该字段，日志较大时列表会快很多', example: '0' },
         ],
         responseExample: JSON.stringify({
           data: [{ id: 1, task_id: 1, task_name: '签到任务', status: 0, content: '执行成功', duration: 2.5, started_at: '2026-03-10T09:00:00' }],

@@ -3235,8 +3235,9 @@ html:not([data-dd-motion="rich"]) .task-status-wrap.dd-running-flow::before {
   }
 }
 
-// 展开行：EP 默认 20px 50px 的内边距太空，收到与表格单元格对齐；紧凑模式下的 6px 也不能套到这里
-.table-card :deep(.el-table__expanded-cell[class*='cell']) {
+// 展开行：EP 默认 20px 50px 的内边距太空，收到与表格单元格对齐；紧凑模式下的 6px 也不能套到这里。
+// 类名写两遍是为了特异性压过 EP；别写回 [class*='cell']，那类选择器会拖慢切页（见 vite.config.ts 的替换表）
+.table-card :deep(.el-table__expanded-cell.el-table__expanded-cell) {
   padding: 4px 16px 16px;
 }
 

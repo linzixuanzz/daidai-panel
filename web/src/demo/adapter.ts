@@ -1766,7 +1766,16 @@ route('DELETE', '/tasks/:id', (ctx) => {
 
 route('GET', '/logs', (ctx) => {
   const page = paginate(filterLogs(ctx.params), ctx.params)
-  return { ...page, data: page.data.map((log) => toLogDict(log)) }
+  // 与服务端一致：默认带正文，with_content=0 时连 content 这个键都不返回
+  const withContent = ctx.params['with_content'] !== '0'
+  return {
+    ...page,
+    data: page.data.map((log) => {
+      const row = toLogDict(log, withContent)
+      if (!withContent) delete row['content']
+      return row
+    }),
+  }
 })
 
 route('DELETE', '/logs/clean', (ctx) => {

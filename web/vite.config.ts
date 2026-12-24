@@ -95,6 +95,101 @@ function selfHostedFontsPlugin(): Plugin {
 }
 
 /**
+ * Element Plus 里 [class*=…] / [class^=…] 选择器的等价替换表：文件名 → [原文, 替换]。
+ *
+ * 样式表里只要有「[class*=x] 后代」这类选择器，浏览器就没法按类名缩小范围，任何元素改 class，
+ * 它的整棵子树都可能重算样式。切页时改的 class 很多，任务页实测重算 7 次、约 1 秒（CPU 降速 4 倍），
+ * 换成普通类名后剩 1 次、约 0.2 秒。
+ *
+ * 每条都必须满足：特异性不变、命中同一批元素（按 element-plus 2.13.5 的组件源码核对）。
+ * - .el-icon：ElIcon 根节点恒有这个类，且排在 class 的最前面，所以 [class^=] 也能换。
+ * - [class*=el-icon-]：EP1 旧字体图标的写法，面板里没有元素会命中，整条规则删掉。
+ *   以后若在链接 / 按钮式单选、多选里用 el-icon--left / --right 这类修饰类，EP 原本的 5px 间距要自己补。
+ * - .el-col：span 默认 24，不写 span 的 el-col 也有 el-col-24，两种写法命中的元素相同。
+ * - 表格树形行：类名是 el-table__row--level-N，列到 9 级（面板目前没有树形表格）。
+ *   不能换成 .el-table__row，那样会连普通展开行的箭头一起命中。
+ * - 展开单元格：类名里本来就有 cell，条件恒真；类名写两遍只为保住特异性。
+ */
+const EP_CLASS_SELECTOR_REWRITES: Record<string, [string, string][]> = {
+  'el-button.css': [['[class*=el-icon]', '.el-icon']],
+  'el-checkbox-button.css': [
+    ['.el-checkbox-button__inner [class*=el-icon-]{line-height:.9}', ''],
+    ['.el-checkbox-button__inner [class*=el-icon-]+span{margin-left:5px}', '']
+  ],
+  'el-radio-button.css': [
+    ['.el-radio-button__inner [class*=el-icon-]{line-height:.9}', ''],
+    ['.el-radio-button__inner [class*=el-icon-]+span{margin-left:5px}', '']
+  ],
+  'el-link.css': [['.el-link [class*=el-icon-]+span{margin-left:5px}', '']],
+  'el-col.css': [['[class*=el-col-]', '.el-col']],
+  'el-date-picker-panel.css': [
+    // 年份按钮是 d-arrow-left / d-arrow-right，原选择器按子串一并命中，不能漏
+    ['[class*=arrow-left]', ':is(.arrow-left,.d-arrow-left)'],
+    ['[class*=arrow-right]', ':is(.arrow-right,.d-arrow-right)']
+  ],
+  'el-input-number.css': [
+    ['[class*=el-icon]', '.el-icon'],
+    ['[class*=large]', '.el-input-number--large'],
+    ['[class*=small]', '.el-input-number--small'],
+    ['[class*=increase]', '.el-input-number__increase'],
+    ['[class*=decrease]', '.el-input-number__decrease']
+  ],
+  'el-menu.css': [['[class^=el-icon]', '.el-icon']],
+  'el-pagination.css': [
+    // 写成一个 :not(列表)，特异性只算一个类；拆成多个 :not() 会变高
+    ['span:not([class*=suffix])', 'span:not(.el-input__suffix,.el-input__suffix-inner,.el-select__suffix)']
+  ],
+  'el-step.css': [['[class*=el-icon]', '.el-icon']],
+  'el-table.css': [
+    [
+      '[class*=el-table__row--level]',
+      `:is(${Array.from({ length: 10 }, (_, level) => `.el-table__row--level-${level}`).join(',')})`
+    ],
+    ['.el-table__expanded-cell[class*=cell]', '.el-table__expanded-cell.el-table__expanded-cell']
+  ]
+}
+
+/**
+ * 按上表改写 Element Plus 的样式，不动 node_modules。dev 与各种构建都生效：
+ * dev 的依赖预构建只打包 JS，css 仍是单独的请求，一样会经过 transform。
+ *
+ * 对不上就直接 throw：升级 Element Plus 后如果选择器变了，静默失效只会让切页重新变卡，没人看得出来。
+ */
+function elementPlusClassSelectorPlugin(): Plugin {
+  return {
+    name: 'daidai-ep-class-selector',
+    // pre：要赶在 Vite 自己的 css 插件之前，拿到的才是 css 原文
+    enforce: 'pre',
+    transform(code, id) {
+      const file = id.split('?')[0]!.match(/\/node_modules\/element-plus\/theme-chalk\/(.+\.css)$/)?.[1]
+      if (!file) return null
+
+      let css = code
+      for (const [from, to] of EP_CLASS_SELECTOR_REWRITES[file] ?? []) {
+        if (!css.includes(from)) {
+          throw new Error(
+            `[daidai-ep-class-selector] element-plus/theme-chalk/${file} 里找不到预期的选择器：${from}\n` +
+              '多半是升级了 Element Plus，请对照新版组件源码更新 vite.config.ts 的 EP_CLASS_SELECTOR_REWRITES。'
+          )
+        }
+        css = css.replaceAll(from, to)
+      }
+
+      const rest = css.match(/[^{}]*\[class[*^]=[^{]*/g)
+      if (rest) {
+        throw new Error(
+          `[daidai-ep-class-selector] element-plus/theme-chalk/${file} 还有没替换的选择器：\n` +
+            `  ${rest.join('\n  ')}\n` +
+            '这类选择器会让切页时整页反复重算样式，请在 vite.config.ts 的 EP_CLASS_SELECTOR_REWRITES 里补上等价写法。'
+        )
+      }
+
+      return css === code ? null : { code: css, map: null }
+    }
+  }
+}
+
+/**
  * 前端包自己的版本号，供 define 写成构建期常量 __DD_WEB_VERSION__（契约 C10，类型声明在 src/shims.d.ts）。
  *
  * 用途只有一个：MainLayout 拿后端版本号和它比，不一致说明浏览器跑的是缓存里的旧前端壳，自动刷新一次
@@ -134,6 +229,7 @@ export default defineConfig(({ mode }) => {
       vue(),
       robotsMetaPlugin(isDemoBuild),
       selfHostedFontsPlugin(),
+      elementPlusClassSelectorPlugin(),
       Components({
         dts: false,
         resolvers: [
@@ -152,6 +248,10 @@ export default defineConfig(({ mode }) => {
       emptyOutDir: true,
       rollupOptions: {
         output: {
+          // 把小于 10KB 的零碎 chunk 尽量并进相邻的块（Element Plus 按需引入会拆出很多几 KB 的小文件）。
+          // 实测首屏 js/css 从 65 个降到 49 个，总字节几乎不变；80ms 往返、10Mbps 下仪表盘卡片大多早出现 150~250ms。
+          // 不把 Element Plus 基础组件并成一个大块：文件数能降到 38，但首屏多下载约 180KB，FCP 反而慢约 230ms。
+          experimentalMinChunkSize: 10000,
           manualChunks(id: string) {
             // Vite 的 preload helper 是虚拟模块（\0vite/preload-helper）。不显式指派的话，
             // Rollup 会把它折进某个 manual chunk；一旦折进 monaco，入口就变成【静态】import monaco chunk，

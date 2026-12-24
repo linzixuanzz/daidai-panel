@@ -605,7 +605,9 @@ function readSavedHealthTask(): TaskOption | null {
  */
 async function pickDefaultHealthTask() {
   try {
-    const res = await taskApi.upcoming(24);
+    // 「未来 24 小时」卡片先于本页挂载完成，它的首次请求已经发出，这里共用同一次结果；
+    // 卡片被用户隐藏时没有这个请求，才自己拉一次。
+    const res = await (upcomingRef.value?.getLatestRequest() ?? taskApi.upcoming(24));
     const sorted = [...(res.tasks || [])].sort((a, b) => b.times.length - a.times.length);
     defaultOptions = sorted.slice(0, 20).map((t) => ({ id: t.id, name: t.name }));
     healthOptions.value = defaultOptions;

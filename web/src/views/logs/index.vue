@@ -253,7 +253,8 @@ async function loadLogs(options?: { silent?: boolean }) {
   }
   selectedIds.value = []
   try {
-    const params: any = { page: page.value, page_size: pageSize.value }
+    // 列表用不到正文（详情弹窗单独请求），不让服务端带回来：运行中每 5 秒刷新一次，一页正文可能有几 MB
+    const params: any = { page: page.value, page_size: pageSize.value, with_content: 0 }
     if (routeTaskId.value) params.task_id = routeTaskId.value
     if (statusFilter.value !== '') params.status = statusFilter.value
     if (keyword.value) params.keyword = keyword.value

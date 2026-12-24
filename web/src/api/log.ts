@@ -16,6 +16,8 @@ export const logApi = {
      */
     start_time?: string
     end_time?: string
+    /** 传 0 时列表不返回 content（一页日志的正文可能有几 MB）；不传照旧返回。看正文用 detail */
+    with_content?: 0
   }) {
     return request.get('/logs', { params }) as Promise<{ data: any[]; total: number; page: number; page_size: number }>
   },
