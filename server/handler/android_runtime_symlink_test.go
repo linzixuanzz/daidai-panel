@@ -178,7 +178,8 @@ func TestAndroidRuntimeInstallSkipsEscapingSymlinks(t *testing.T) {
 	output := rec.Body.String()
 
 	targetDir := filepath.Join(binDir, "node")
-	if link, err := os.Readlink(filepath.Join(targetDir, "bin", "npm")); err != nil || link != "../lib/node_modules/npm/bin/npm-cli.js" {
+	// Windows 的 os.Readlink 返回反斜杠路径，统一成正斜杠再比较
+	if link, err := os.Readlink(filepath.Join(targetDir, "bin", "npm")); err != nil || filepath.ToSlash(link) != "../lib/node_modules/npm/bin/npm-cli.js" {
 		t.Fatalf("包内相对链接应当照常创建，实际 %q %v\n%s", link, err, output)
 	}
 	if data, err := os.ReadFile(filepath.Join(targetDir, "bin", "npm")); err != nil || string(data) != "// npm" {
