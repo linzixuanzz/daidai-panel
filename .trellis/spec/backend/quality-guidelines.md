@@ -2150,6 +2150,12 @@ def: SystemConfigDefinition{
 - `/notifications/types` 的响应只允许新增键，不允许改名或改类型；`type` / `name` / 顺序是老客户端的契约，改动必须同步更新 `TestNotifyChannelTypesRemainBackwardCompatible` 的基线。
 - **`proxy` 键（telegram、wecom_app 声明）语义统一**：渠道值非空用它；空则回落系统设置 `proxy_url`；再空走进程环境变量 `HTTP(S)_PROXY`，最后才直连（`NewHTTPClientWithProxy`）。wecom_app 的取 token 与发消息共用同一个 client。`proxy` 是正向代理，与 wecom_app 的 `base_url`（反代基础地址）可叠加。
 - 保存期校验：`model.ValidateNotifyChannelConfig(type, normalized)`（Create）/ `ValidateNotifyChannelConfigChange(type, normalized, previous)`（Update）。只校验该渠道类型**声明过**的键，校验表目前只登记 `proxy`（复用 `normalizeProxyURL`）；空值、未知类型、解不开的 JSON 一律放行。
+- **email 的信封发件人与邮件头 From 分开算（v4.1.2，#207）**：`sendEmailWithFormat` 里 `cfg["from"]` 可以是显示名称。SMTP 的 `MAIL FROM` 必须是邮箱地址，把名字原样交出去，QQ 邮箱回 `502 Invalid input`（这是 SMTP 回复码，不是 HTTP 502）。
+  - `from` 为空（已回落成 `smtp_user`）、或与 `smtp_user` 完全相同 → 不进新分支。**裸地址与留空两种的整份报文必须与 v4.1.1 逐字节一致**（老用户的现有配置）。
+  - `net/mail.ParseAddress` 解析成功且 `Name != ""`（`名字 <a@b.c>`）→ 信封用 `Address`，头用 `Address.String()`（名字按 RFC 2047 编码，行内无非 ASCII 字节）。裸地址解析后 `Name` 为空，**不能**走 `String()`：它会给地址加尖括号，报文就变了。
+  - 只有名字（不含 `@`）且 `smtp_user` **含 `@`** → 信封用 `smtp_user`，头用 `(&mail.Address{Name, Address: smtp_user}).String()`。
+  - 其余一律保持旧行为：`smtp_user` 不是邮箱地址（内网中继的登录名 `relay-user`、服务商的 `apikey`）、解析不了又含 `@`（`a@b.c, c@d.e`、`<a@b.c>`）。账号不是邮箱时原来填 `noreply` 这类本地发件人可能发得出去，换成登录名反而会坏，From 头还会变成残缺的 `<relay-user@>`。
+  - 换行先由 `headerValue` 换成空格再解析，名字里的换行进不了报文头。
 
 ### 4. Validation & Error Matrix
 
@@ -2183,6 +2189,8 @@ def: SystemConfigDefinition{
 - Bad：为了「严格」把非字符串值一律 400。库里已经存在的坏记录会因为「原有的坏值」而永远存不进去，用户只能去改数据库。
 - Bad：把嵌套对象 `fmt.Sprint` 成 `map[Authorization:Bearer xxx]` 存下去。把「发不出去」换成了「发出去的是垃圾」，更难排查。
 - Bad：`/notifications/types` 继续手写渠道列表。加渠道漏改一处，用户就会在下拉里看到一个打开没有任何输入框的渠道。
+- Good（v4.1.2，#207）：`from=呆呆面板`、`smtp_user=bot@qq.com` → `MAIL FROM:<bot@qq.com>`，`From: =?utf-8?q?...?= <bot@qq.com>`，QQ 邮箱收下。
+- Bad：只要 `smtp_user` 非空就拿它当地址。`smtp_user=relay-user`、`from=noreply` 原来的信封是 `noreply`，改完变成 `relay-user`、From 头是 `"noreply" <relay-user@>`，把可能在用的配置改坏。
 
 ### 6. Tests Required
 
@@ -2202,6 +2210,7 @@ def: SystemConfigDefinition{
   - `TestSendWecomAppUsesChannelProxy` / `TestSendWecomAppChannelProxyOverridesGlobal` / `TestSendWecomAppFallsBackToGlobalProxy`（回归锁，修复前就是绿的）/ `TestSendWecomAppRejectsMalformedProxy`
   - 行为用例一律用 **loopback httptest 源站 + 记录代理、双向计数**；不要用 `.invalid` 域名（本机 fake-ip 会应答 503，突变时报错不指向「直连了」）
 - `TestCommittedDemoFixturesMatchRegistry`（`server/cmd/gen-demo-fixtures`：生成到临时目录与仓库 fixture 做 CRLF 归一后逐字比对，陈旧的演示站 fixture 在 CI 里直接红）
+- email 发件人（`notifier_email_from_test.go`，#207）：`TestSendEmailSeparatesEnvelopeFromAndHeaderFrom` 表驱动断言「信封发件人 + `From:` 行」，纯文本与 HTML 各跑一遍，含只有名字、`名字 <地址>`、裸地址、留空、账号不是邮箱（留空 / 只有名字）、没有账号、认不出来的写法；`TestSendEmailBareAddressKeepsLegacyMessage` 把裸地址与留空的整份报文写死。改这段逻辑后，把 `notifier.go` 用 `go test -overlay` 换回上一版，写死的报文用例在旧代码上也必须通过。
 - 修改后至少运行：
 
 ```bash
@@ -4315,6 +4324,7 @@ go test ./service -run "^TestSchedulerV2AddJobSkipsTasksPendingDisable$" -count=
 ### 1. Scope / Trigger
 
 - 触发：修改 `server/service/node_abi_rebuild.go`、`server/service/python_libc_repair.go`、`server/service/python_runtime.go` 的模块版迁移、`Magisk/service.sh` 的 deps 快照回填、`Magisk/customize.sh` 的运行时版本、`server/handler/deps.go` 的卸载命令，或调整启动钩子顺序时必须看本节。
+- v4.1.2（#208）起还包括：修改 `server/service/python_missing_files.go`、`server/handler/deps.go` 的 `installDependency` / `Reinstall` / `BatchReinstall`、`server/service/dependency_auto_install.go` 里 Python 分支的命令构造。
 - 原因：模块刷新版 / Docker 换镜像会换掉容器里的 Python 与 Node，但 `deps/` 原样保留。旧记录指向已不存在的解释器、旧 ABI 的原生扩展加载失败、按另一种 C 库编译的扩展加载失败，用户看到的都是「定时任务突然报 ModuleNotFoundError / NODE_MODULE_VERSION 不匹配 / `libc.musl-x86_64.so.1: cannot open shared object file`」（#150）。
 
 ### 2. Signatures
@@ -4324,6 +4334,11 @@ go test ./service -run "^TestSchedulerV2AddJobSkipsTasksPendingDisable$" -count=
 - 标记文件：`<Data.Dir>/deps/nodejs/.daidai-node-abi`，内容为 `process.versions.modules`（常量 `nodeABIMarkerFileName`）。
 - `service.RepairPythonPackagesForLibcChange()`（v3.3.3，#150）：`main.go` 中挂在 `RebuildNodeDependenciesIfABIChanged()` 之后，只在 Linux 执行，整个过程放后台 goroutine。
 - 标记文件：`<venv>/.daidai-python-libc`（即 `<Data.Dir>/deps/python/<版本>/.daidai-python-libc`），内容为 `musl` 或 `glibc`（常量 `pythonLibcMarkerFileName`）。
+- `service.PythonPackageFilesMissing(pythonVersion, name) bool`（v4.1.2，#208）：这个包在托管 venv 里是不是「有 dist-info、登记的文件却不在」。
+- `service.PythonForceReinstallTarget(pythonVersion, name) (target string, installed bool)`：强制重装时交给 pip 的写法；`installed=false` 表示 venv 里没有它的任何 dist-info。
+- `service.NewPipForceReinstallCommandForPythonVersion(pythonVersion, target)`：`pip install <原有的系统级参数> --force-reinstall --no-deps <target>`。
+- `repairPythonVenvMissingFiles(version)`：挂在 `RepairPythonPackagesForLibcChange` 的后台协程里，每个版本的 C 库修复之后调用；同样只在 Linux 执行。
+- `handler.dependencyReinstallIDs`（`sync.Map`）：`Reinstall` / `BatchReinstall` 在调 `dependencyInstallRunner` 之前 `Store`、它返回后 `Delete`；`installDependency` 的 Python 分支 `Load`。`dependencyInstallRunner` 的签名不变。
 
 ### 3. Contracts
 
@@ -4341,6 +4356,15 @@ go test ./service -run "^TestSchedulerV2AddJobSkipsTasksPendingDisable$" -count=
   - 用 `encoding/csv` 解析 `*.dist-info/RECORD` 归属到发行包，名字与版本取自 dist-info 目录名（按最后一个 `-` 切）；不属于任何 RECORD 的孤儿文件只记日志、不处理（面板不知道该装什么）。逐包执行 pip：一条命令里任何一个包失败会整批不装。不整个重建 venv：面板没登记的包（终端手动装的、传递依赖）会全丢，重装窗口里任务大面积 `ModuleNotFoundError`。
   - 标记放 venv 目录里：venv 被隔离重建时标记跟着消失，与它描述的 site-packages 同源，不需要像 Node 那样改 `Magisk/service.sh`。**全部成功才写标记**，有失败就不写、下次启动再试 —— 与 Node「重建失败也写标记」相反，因为 pip 失败多半是开机时网络未通这类暂时问题，而面板的重装按钮对这种包是空操作，不自动重试用户就没有出路。依赖记录的 `status` 一律不改。
 - **pip uninstall 没有 `--no-deps`**：它本来就不删依赖，带上这个选项 pip 在参数解析阶段就以退出码 2 退出、一个包都不卸。`BuildPipUninstallArgs` / `NewPipUninstallCommandForPythonVersion` 刻意不留「额外选项」参数；强制 / 批量卸载（先删记录、后台卸载）失败时必须把输出末尾写进面板日志，不能无声失败。
+- **「显示已安装、文件却不在」只能靠强制重装修（v4.1.2，#208）**：site-packages 里留着 `pillow-x.dist-info`、`PIL/` 不在时，`pip install pillow` 只回 `Requirement already satisfied` 就结束，`pip list` / `pip show` 也照常列出它，所以 v4.1.1 及以前「安装」「重装」「批量重装」、任务自动安装全是空操作，启动校验也看不出来。
+  - **判缺文件**（`inspectPythonDists`，三处共用这一份）：遍历 `*.dist-info`，目录名按最后一个 `-` 切成名字 / 版本，名字过 `CanonicalizePythonPackageName` 再比；`~` 开头的残目录跳过。读 `RECORD`（`encoding/csv`），这些行不算缺：`../` 开头或绝对路径（装在 site-packages 外的命令行入口）、路径里有 `__pycache__` 段或以 `.pyc` 结尾。只认 `os.IsNotExist`，读不了不等于丢了。没有 `RECORD` 的判断不了，按不缺处理。
+  - **同一个包有几份 dist-info 时，只要有一份文件齐全就不算缺**：`Magisk/service.sh` 开机用 `cp -rf` 回填快照、只覆盖不删，升级过的包会残留旧版 dist-info；拿残留的旧版去判，启动修复会把好好的新版降级成旧版，之后每次安装也都走强制重装。空的或解析不出内容的 `RECORD` 不能证明文件齐全。
+  - **强制重装必须锁当前版本**：不带版本号的 `--force-reinstall` 会升到最新版，批量重装等于把所有包升级一遍，加上 `--no-deps` 还可能装出互相不兼容的版本。`PythonForceReinstallTarget`：记录名自带约束或地址（含 `= > < ~ ! @ ;` 任一字符）→ 原样返回；否则先只看文件齐全的 dist-info、没有齐全的再看全部，候选里恰好只有一个版本才返回 `<dist-info 里的名字>==<版本>`，有多个版本时原样返回记录名（不替用户猜）。
+  - **三条路径**：`Reinstall` / `BatchReinstall` 对 Python 依赖只要 `installed=true` 就强制重装（不看缺不缺文件）；`installDependency` 的普通安装、`InstallAutoDependency` 只在 `PythonPackageFilesMissing` 为 true 时强制。`installed=false`（上次安装失败后点重装）仍是一条普通的 `pip install <记录名>`。**不缺文件时三条路径拼出的命令与 v4.1.1 逐字相同。**
+  - 强制重装带 `--no-deps`，所以 `installDependency` 在它成功后接一步普通的 `pip install <记录名>`（`depFollowUpStep`）补依赖与 extras；playwright 的 Chromium 下载排在这一步之后。自动安装不接这一步，缺别的模块时执行器本来就会再装。
+  - `NewPipInstallCommandForPythonVersionWithFlags` 会用传入的 flags **替换**走系统 pip 时自带的 `--break-system-packages --user`，强制重装要走 `NewPipForceReinstallCommandForPythonVersion`（两者都带）。PEP 668 重试那一处是手工把四个选项拼齐的。
+  - 是否缺文件放在构造完普通 pip 命令**之后**判断：构造时可能重建了坏掉的 venv，要看的是重建之后的状态。
+  - 启动修复看的是 venv 里**全部**的包（间接依赖缺文件脚本一样 import 失败），逐包 `pip install --force-reinstall --no-deps <名字>==<版本>`，命令复用 `newPythonLibcRepairCommandFunc`。不写标记、不改 `status`；失败的下次启动再试。没有缺文件时不起子进程、不打日志。
 
 ### 4. Validation & Error Matrix
 
@@ -4352,6 +4376,7 @@ go test ./service -run "^TestSchedulerV2AddJobSkipsTasksPendingDisable$" -count=
 - 重建失败 / 重建后仍加载失败 → 写标记 + warn 日志提示到依赖管理里重装（同一 ABI 不再自动重试，避免没有编译链的精简镜像每次开机重跑）。
 - 迁移侧：非模块运行态、`DAIDAI_PYTHON_VERSION` 为空或不在 3.10–3.12、当前版本探测不到解释器 → 一律不动任何记录。
 - Python C 库侧：非 Linux / venv 不存在 / 解释器 C 库判不出 → 不做事、不写标记；标记与当前 C 库相同 → 不扫描；没有外来 `.so`（或外来的全是孤儿文件）→ 写标记、不跑 pip；有包重装失败 → warn 日志（提示删除 `deps/python/<版本>` 后重启可重建）、**不写标记**。
+- 缺文件侧（#208）：找不到 site-packages → 判定返回 false、启动修复不做事；dist-info 没有 `RECORD` → 不算缺，但点「重装」仍会强制重装，pip 报 `Cannot uninstall … RECORD file not found`、记录变 failed（包本身没被动，仍能 import）；原版本在当前镜像源里找不到（本地 wheel、私有包、已下架版本）→ 强制重装失败、记录变 failed，同样不破坏已装的包；强制重装成功、补依赖那一步失败 → 记录 failed，日志里先有 `[强制重装完成，检查并补齐它的依赖]` 再有 pip 的报错。
 
 ### 5. Good/Base/Bad Cases
 
@@ -4361,6 +4386,10 @@ go test ./service -run "^TestSchedulerV2AddJobSkipsTasksPendingDisable$" -count=
 - Good：Docker 从 `latest`（Alpine）换到 `debian`，数据卷里 musl 版 `pycryptodome` 报 `libc.musl-x86_64.so.1` 找不到 → 下次启动只重装 `pycryptodome==3.23.0` 这一个包，纯 Python 包一个不碰。
 - Bad：只按 ABI 号 / 解释器版本判断运行时变了没有，漏掉 musl ↔ glibc（两个镜像 Python 同版本同路径、Node 同为 24，ABI 号都不变）。
 - Bad：`pip uninstall -y --no-deps <name>` —— 选项不存在，退出码 2、什么都没卸；强制 / 批量卸载又是先删记录，v1.3.0 起多年「只删了记录」没人发现。当年的单测还把 `--no-deps` 断言成必须存在，把 bug 钉成了契约（#150 反转）。
+- Good（#208）：`six-1.16.0.dist-info` 在、`six.py` 不在 → 点「重装」执行 `install --force-reinstall --no-deps six==1.16.0`，再 `install six`；装回来的仍是 1.16.0。
+- Base（#208）：记录是 failed、venv 里没有这个包 → 点「重装」只有一条 `install <记录名>`，与 v4.1.1 相同。
+- Bad（#208）：强制重装不带版本号 —— 用真 pip 实测 `toolz 0.12.0` 点一次重装变成 1.2.0。
+- Bad（#208）：只按「有一份 dist-info 缺文件」判缺 —— `urllib3 1.26.18 → 2.2.3` 后快照回填留下旧 dist-info，启动修复执行 `urllib3==1.26.18`，把 2.2.3 降级。
 
 ### 6. Tests Required
 
@@ -4369,6 +4398,9 @@ go test ./service -run "^TestSchedulerV2AddJobSkipsTasksPendingDisable$" -count=
 - 静态门禁：`magisk_assets_test.go` 断言 `service.sh` 的标记删除位于快照回填之后，且文件名与 Go 常量一致。
 - Python C 库（`python_libc_repair_test.go`，注入平台、解释器 C 库判定、`.so` 的 NEEDED 读取与 pip 命令构造，不读真 ELF、不真跑 pip）：标记相同不扫描；无外来 `.so` 写标记不跑 pip；同一发行包多个外来 `.so` 只修一次；两个包各修一次且健康包不动；当前 musl 时 glibc 扩展算外来；一个包失败其余照跑且不写标记；孤儿文件只记日志；RECORD 路径带逗号被加引号；C 库判不出 / venv 不存在 / 非 Linux 什么都不做。`startup_wiring_test.go` 钉住接线顺序。
 - 卸载参数：`TestBuildPipUninstallArgsDropsUserFlag` 逐项断言完整参数 `uninstall -y --break-system-packages requests`，多塞任何选项都会变红。
+- 缺文件（`python_missing_files_test.go`，#208）：判定的表驱动（齐全 / 包目录被删 / 只缺 `.pyc` 与 `__pycache__` / 只缺 `../` 开头的 / 没装过 / 没有 `RECORD` / `~` 残目录 / 名字大小写与约束写法）；两份 dist-info 一份齐全不算缺、两份都缺才算缺；`PythonForceReinstallTarget` 的表驱动（没装过、锁版本、原样返回、多版本）；启动修复只对缺文件的包发命令、一个失败不影响其它；自动安装缺文件时参数是 `--force-reinstall --no-deps <名字>==<版本>`，不缺时与以前一致。
+- 安装路径（`handler/deps_force_reinstall_test.go`，假 venv + 只记录参数的假 pip）：重装 / 批量重装一个装过的包 → 强制重装 + 一步普通安装；没装过的包点重装 → 只有一条普通安装；文件齐全时点「安装」→ 不含 `--force-reinstall`；重装返回后标记已清；playwright 的下载排在两条 pip 之后。
+- 这类改动必须在 Linux 上用**真实的 pip** 跑一遍（WSL 即可）：装一个不是最新版的包、删掉模块文件留下 dist-info，分别走安装 / 重装 / 批量重装 / 任务自动安装 / 重启后的启动修复，逐条断言能 import 且**版本没变**。假 pip 只能证明参数，证明不了 pip 认不认。
 - 修改后至少运行：
 
 ```bash
