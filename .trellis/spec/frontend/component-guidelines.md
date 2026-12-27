@@ -86,6 +86,14 @@ Vue 单文件组件通常按下面顺序组织：
 
 ---
 
+## 媒体查询里给规则加了祖先前缀，要同时给它补上下界（v4.1.1，#204）
+
+- 现象：v4.0.11 为了区分大屏模式，把仪表盘 `@media (max-width: 1280px)` / `(max-width: 1024px)` 里的 `.dash-kpis`（4 列）包进了 `.dashboard-page:not(.is-screen)` / `.dashboard-page.is-screen`，
+  优先级从此高过后面 `@media (max-width: 900px)` 里裸的 `.dash-kpis`（2 列）。手机上四张统计卡被挤成一排，每张 76px 宽、标题逐字竖排；构建和桌面宽度下都看不出来。
+- 规则：同一个属性在几档 `max-width` 里层层覆盖，靠的是「选择器优先级相同、写在后面的赢」。给其中一档加了前缀，就把它改成带下界的区间
+  （`(min-width: 901px) and (max-width: 1280px)`），让更窄的档根本不参与；不要靠再堆选择器或 `!important` 把优先级抢回来。
+- 验收：改任何页面的断点规则后，用 CDP 按 360 / 393 / 768 / 900 / 901 / 1024 / 1280 / 1281 逐档量 `getComputedStyle(el).gridTemplateColumns`，有大屏模式（`.is-screen`）的页面另量一遍。
+
 ## 移动端全屏弹窗：为什么 media 块里要单独写一遍 `.is-fullscreen`
 
 > 记录日期 2026-08-08（基线 v3.0.1 发现），**v3.0.2 已修复**。

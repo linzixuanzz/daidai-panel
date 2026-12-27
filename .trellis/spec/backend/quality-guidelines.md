@@ -3972,6 +3972,16 @@ case <-timer.C:
   原因：`NODE_OPTIONS=--import=data:...` 这类写法让「改环境变量」直接等于「执行代码」，不拦住三档就形同虚设。
 - 🔴 **MCP 输出里 env 的 value 一律遮蔽**（`MaskEnvValue` + `value_masked: true`，含写工具回显），不再按名字判断；`list_envs` 关键词不按值匹配；
   `import_envs` 拒绝导回遮蔽值。按名字猜的规则在事件里只遮住 23 个变量名中的 6 个（`elmck`、`sfsyUrl` 都是明文）。网页端的 `envSecret.ts` 仍按名字判断显示，与 MCP 不再同口径。
+- 🔴 **日志正文与运行输出里的变量值也要隐藏（v4.1.1，#205）**：`maskEnvValuesInText(text) (string, bool)`（`mcptools/envsecret.go`）把出现的变量值换成固定的 `******`，
+  只接在两个出口上：`formatLogDetail` 的 `content`（`get_task_log` / `get_log`）与 `scriptRunOutput` 的 `output`（`run_code` / `run_script`，含 `run_id` 续取与 `stop`）；真的换过才带 `env_values_masked: true`。
+  - 参与替换的是 `env_vars` 全部变量（含禁用，不按名字判断）的整段值、每个账号的值、按换行拆的每行，`TrimSpace` 后不少于 8 个字符（`utf8.RuneCountInString`）；长的先换。
+    「每个账号的值」要和 `service.splitTaskEnvValues` 的三种拆法对齐：`&`、`&&`、JSON 字符串数组（`desi` / `conc` 交给脚本的就是其中一项）；值里带 `\` 的还要多认一份 `\\`
+    （同名多条合并注入时 `escapeTaskEnvValue` 会把反斜杠写成两个，脚本打印的是转义后的样子）。分账号规则再变时这里要跟着改。
+  - 代价是「变量段数 × 文本大小」：实测 1000 条变量、5MB 日志约 2～3 秒，常见规模（几十条变量）是毫秒级。取值失败（`AllEnvValues` 查库出错）时这一次不替换，不报错。
+  - **先替换、再 `tailText` 截断**：反过来会让跨在截断点上的值露出后半截。
+  - 值经包级变量 `mcptools.EnvValueSource func() []string` 取（`model.AllEnvValues`），由 `handler.NewMCPHandler` 与 `cmd/ddp` 的 `runMCP` 两处注入，每次调用现取、不缓存；为 nil 时不替换。`mcptools` 仍不 import `database` / `handler`。
+  - **不要挪进 `renderOutput` 做成统一过滤**：`read_script` 的内容、任务 `command`、订阅地址是「读出来改完再写回去」的字段，打了码会被 AI 原样存回去、覆盖真实内容（与 `import_envs` 拒收遮蔽值是同一个教训）。
+  - 这只防「正常使用时顺带看到」，防不住脚本把值编码、拆开后输出或外发；面向用户的文案（`docs/mcp.md`、README、`McpConfigCard.vue`、`apiData.ts`）必须写明这一点，不能写成「AI 看不到」。
 - 工具调用在进程内走 `engine.ServeHTTP` 派发到既有 handler，**不复制业务逻辑**：接口改了行为，工具自动跟上。
 - 每次请求现读配置（不进 `reloadRuntimeConfigKeys`），关掉开关立即生效；stdio 守卫每次调用前重读三个开关，执行类调用（`IsExecCall`）还要查 `mcp_allow_exec`。
 - 跨域：MCP 端点必须校验 Origin，外站 Origin 一律 403。
@@ -3994,6 +4004,8 @@ case <-timer.C:
 - 鉴权：Basic、应用 Bearer、登录 Bearer（403）、脚本令牌与 notify-only（403）、只有 `*` 的应用（403）、错误 secret、无凭据、外站 Origin。
 - 运行时变量名单覆盖 create / update（只传 id、改名）/ import / batch enable 四条路径（`runtime_env_guard_test.go`）。
 - 所有返回 env 的工具都遮蔽，普通变量名也遮蔽。
+- 日志 / 运行输出隐藏变量值（`env_values_mask_test.go`，v4.1.1）：整段、`&` / `&&` / JSON 数组分账号、反斜杠转义、多行值的一行、前缀关系不留尾巴、7 与 8 个字符（含多字节）的边界、值跨 48KB 截断点、
+  `EnvValueSource` 为 nil 时输出不变、`read_script` 与 `get_task` 的 `command` 不受影响；`handler` 端到端用只勾 `logs,mcp`（不勾 `envs`）的应用（`TestMCPGetLogMasksEnvValuesEndToEnd`）。
 - `ddp mcp` stdio：initialize → tools/list → 一次真实工具调用；应用去掉 mcp 后下一次调用报错。
 - 修改后至少运行：
 
@@ -4398,11 +4410,15 @@ cmd, err := newNpmRebuildCommandFunc(nodeDir, nodePackageNames(broken))
 ### 2. Signatures
 
 - `service.GetResourceInfo()`：Linux 上 CPU 与网速取自 `defaultLinuxResourceSampler.current()`（`sync.Once` 懒启动后台循环，每 3 秒一次）；没有缓存时同步采样一次兜底，并发的首次请求只采一次。
+- `getLinuxDisk(dataDir string) (total, used, free uint64)`（v4.1.1，#206）：`resource_monitor_disk_linux.go` 用 `syscall.Statfs`；`resource_monitor_disk_other.go` 是 `!linux` 的全 0 空实现（`Statfs_t` 在 Windows 上不存在）。
 - MCP：`readToolNames` / `writeToolNames`（`server/mcptools/server.go`）是工具的完整名单，测试按名单逐个核对注册与注解。
 
 ### 3. Contracts
 
 - **不要在接口请求里现场采样 CPU**：请求并发时面板自己处理这批请求的开销会落进采样窗口，两核机器上读数常年 50% 左右（#140）。口径：忙碌 = 总计 − idle − iowait，总计不累加 `guest` / `guest_nice`（已计入 user / nice）。
+- **磁盘用量量的是数据目录所在的文件系统，用 `statfs`、不起 `df` 进程（v4.1.1，#206）**：安卓 / Termux 的 `df` 不认 `-B1`，`/` 又是只读的小根分区，旧实现三个数全是 0。
+  数据目录为空、`statfs` 失败或总块数为 0 时退回 `/`，仍拿不到就保持 0（不报错、不打日志）。块大小取 `Frsize`、为 0 时取 `Bsize`；这两个字段在 386 / arm 上是 `int32`，一律先转 `uint64` 再乘；
+  `Bfree > Blocks` 时已用按 0。口径与 Windows（`resolveWindowsDiskRoot(info.DataDir)`）、「需要关注」里的「数据盘使用率」一致；数据目录单独挂盘的实例，升级后数字与 `disk_warn` 告警都跟着换成那块盘。
 - MCP 工具只做「转发到已有开放接口 + 整理结果」，权限沿用接口本身的 scope 与角色校验；写入 / 执行工具只能经 `addWriteTool` 在 `allowMutations` 时注册。
 - **会覆盖已有数据的也算破坏性**：重命名 / 移动 / 复制（同名静默覆盖）、创建同名备份，与删除、恢复一样标 DestructiveHint。
 - 面板接口对「全部失败」也回 200 时（批量删除脚本、删除不存在的备份），工具要自己判定并返回错误，不能把失败当成功转述给 Agent。
@@ -4413,6 +4429,7 @@ cmd, err := newNpmRebuildCommandFunc(nodeDir, nodePackageNames(broken))
 ### 4. Validation & Error Matrix
 
 - 采样读不到 `/proc/stat` 或两次快照总差为 0 → 使用率按 0 处理，不报错。
+- `statfs` 对数据目录失败或总块数为 0（`/proc`、`/sys` 这类）→ 退回量 `/`；都拿不到 → 0 / 0 / 0，使用率 0。
 - 只读模式 → 写入工具一个都不注册；新增工具忘记加进名单 → 名单测试变红。
 - `import_envs` 替换模式会先删全部变量：导入前先校验变量名与「看起来是脱敏值」的敏感变量，任一不合规就整体拒绝，避免删光后又导入失败。
 
@@ -4424,6 +4441,8 @@ cmd, err := newNpmRebuildCommandFunc(nodeDir, nodePackageNames(broken))
 ### 6. Tests Required
 
 - `resource_monitor_test.go`：由两份 `/proc/stat` 快照算使用率（普通 / iowait / guest / 计数回绕）、缓存命中不阻塞、并发兜底只采样一次。
+- `resource_monitor_disk_linux_test.go`（`//go:build linux`；本机用 `GOOS=linux go test -c` 编出来放进 WSL 跑）：`t.TempDir()` 总量 > 0 且已用、可用不超过总量；不存在的路径退回 `/`。
+  改这里必须把 linux 的 amd64 / arm64 / 386 / arm 与 windows/amd64 各交叉编译一遍；端到端用「数据目录放在单独挂载的 tmpfs 上」核对 `/system/info` 与 `df -B1` 逐字节一致。
 - `mcptools`：每个工具断言路由、方法、参数映射与结果整理；只读模式不注册写工具；破坏性名单与注解一致；`read_script` 多段拼接等于原文。
 
 ### 7. Wrong vs Correct
