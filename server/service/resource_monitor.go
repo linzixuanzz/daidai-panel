@@ -5,7 +5,6 @@ import (
 	"log"
 	"math"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -75,7 +74,7 @@ func GetResourceInfo() ResourceInfo {
 			info.MemoryUsage = math.Round(float64(info.MemoryUsed)/float64(info.MemoryTotal)*10000) / 100
 		}
 
-		info.DiskTotal, info.DiskUsed, info.DiskFree = getLinuxDisk()
+		info.DiskTotal, info.DiskUsed, info.DiskFree = getLinuxDisk(info.DataDir)
 		if info.DiskTotal > 0 {
 			info.DiskUsage = math.Round(float64(info.DiskUsed)/float64(info.DiskTotal)*10000) / 100
 		}
@@ -184,25 +183,6 @@ func parseProcMeminfo(content []byte) (total, used, free uint64) {
 	free = available
 	used = total - available
 	return total, used, free
-}
-
-func getLinuxDisk() (total, used, free uint64) {
-	out, err := exec.Command("df", "-B1", "/").Output()
-	if err != nil {
-		return
-	}
-	lines := strings.Split(string(out), "\n")
-	if len(lines) < 2 {
-		return
-	}
-	fields := strings.Fields(lines[1])
-	if len(fields) < 4 {
-		return
-	}
-	total, _ = strconv.ParseUint(fields[1], 10, 64)
-	used, _ = strconv.ParseUint(fields[2], 10, 64)
-	free, _ = strconv.ParseUint(fields[3], 10, 64)
-	return
 }
 
 // procStatCPU 是 /proc/stat 汇总行「cpu 」的一份累计计数快照（单位 jiffies），
