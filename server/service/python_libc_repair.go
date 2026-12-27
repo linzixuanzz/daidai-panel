@@ -30,7 +30,7 @@ var (
 // Debian/glibc，或者反过来），按原版本强制重装链接到另一种 C 库的发行包（#150）。
 //
 // 两种镜像的 Python 装在同一路径、同一版本，数据卷里的 venv 照样能跑：健康检查、启动校验都看不出问题，
-// 而 pip install 对「已安装」的包直接跳过，面板上的重装按钮也修不好。只在 Linux 执行，整个过程放后台。
+// 而 pip install 对「已安装」的包直接跳过，v4.1.2 之前面板上的重装按钮也修不好（v4.1.2 起「重装」会按原版本强制重装）。只在 Linux 执行，整个过程放后台。
 func RepairPythonPackagesForLibcChange() {
 	if pythonLibcRepairGOOS != "linux" {
 		return
@@ -38,6 +38,7 @@ func RepairPythonPackagesForLibcChange() {
 	go func() {
 		for _, version := range CurrentPythonRuntimeVersions() {
 			repairPythonVenvForLibcChange(version)
+			repairPythonVenvMissingFiles(version) // 顺带修「显示已安装、文件却不在」的包（#208）
 		}
 	}()
 }
@@ -124,7 +125,7 @@ func repairPythonVenvForLibcChange(version string) {
 		}
 	}
 	// 有失败就不写标记、下次启动再试：失败多半是开机时网络还没通这类暂时问题，下载或构建失败时旧包原样保留，
-	// 不会更糟。而面板上的重装按钮对这种包是空操作，不自动重试用户就没有别的出路。
+	// 不会更糟。而 v4.1.2 之前面板上的重装按钮对这种包是空操作，不自动重试用户就没有别的出路（v4.1.2 起「重装」会按原版本强制重装）。
 	if failed {
 		log.Printf("warn: [Python 依赖] Python %s 还有包没能重装，下次启动会再试；也可以删除数据目录下的 deps/python/%s 后重启，面板会重建环境并重装已登记的依赖", version, version)
 		return

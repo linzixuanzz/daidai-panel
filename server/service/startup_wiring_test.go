@@ -116,7 +116,7 @@ func TestMainWiresNodeABIRebuildAfterDependencyVerification(t *testing.T) {
 }
 
 // main：Python 跨 C 库修复（#150）接在 Node ABI 重建之后。删掉它，从 Alpine 换到 Debian 镜像后，
-// 数据卷里按 musl 编译的原生扩展会一直加载不了，面板上的重装按钮也修不好（pip 对已安装的包直接跳过）。
+// 数据卷里按 musl 编译的原生扩展会一直加载不了，v4.1.2 之前面板上的重装按钮也修不好（pip 对已安装的包直接跳过；v4.1.2 起「重装」会按原版本强制重装）。
 func TestMainWiresPythonLibcRepairAfterNodeABIRebuild(t *testing.T) {
 	calls := collectCallNamesInFunc(t, "../main.go", "main")
 	assertStartupCallOrder(t, "main", calls,

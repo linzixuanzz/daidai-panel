@@ -190,7 +190,7 @@ func main() {
 	// 排在启动校验之后：它排队的 Node 依赖重装与这里的 npm rebuild 共用同一把包操作锁，后台串行、不阻塞启动。
 	service.RebuildNodeDependenciesIfABIChanged()
 	// Docker 在 Alpine（musl）与 Debian（glibc）镜像之间切换后，数据卷里 venv 的原生扩展链接的是另一种 C 库，
-	// 「已安装」却加载不了，重装按钮也修不好（#150）。同样排在启动校验之后，后台按原版本定点重装，不阻塞启动。
+	// 「已安装」却加载不了，v4.1.2 之前重装按钮也修不好（#150；v4.1.2 起「重装」会按原版本强制重装）。同样排在启动校验之后，后台按原版本定点重装，不阻塞启动。
 	service.RepairPythonPackagesForLibcChange()
 	handler.FinalizePendingAutoUpdateOnStartup()
 	// 根目录那两份通知辅助脚本（notify.py / sendNotify.js）只读写两个文件，照旧同步准备好，开机任务一跑就能用。

@@ -36,6 +36,10 @@ var (
 	depOpsMu        sync.Mutex
 
 	dependencyInstallRunner = installDependency
+
+	// dependencyReinstallIDs 记着「这次是用户点的重装」的依赖 ID：调 dependencyInstallRunner 之前存、它返回后删
+	// （它同步跑到命令结束）。installDependency 据此强制重装 Python 包（#208）。
+	dependencyReinstallIDs sync.Map
 )
 
 // defaultDependencyOperationTimeout 是 dependency_install_timeout_minutes 读不出来时的兜底值，
@@ -543,7 +547,13 @@ func (h *DepsHandler) Reinstall(c *gin.Context) {
 		"log":    "",
 	})
 
-	go dependencyInstallRunner(dep.ID, dep.Type, dep.Name)
+	// runner 先取好再进协程，与直接 go dependencyInstallRunner(...) 的取值时机一致。
+	runner := dependencyInstallRunner
+	dependencyReinstallIDs.Store(dep.ID, true)
+	go func() {
+		runner(dep.ID, dep.Type, dep.Name)
+		dependencyReinstallIDs.Delete(dep.ID)
+	}()
 
 	response.Success(c, gin.H{"message": "重新安装中"})
 }
@@ -616,7 +626,9 @@ func (h *DepsHandler) BatchReinstall(c *gin.Context) {
 				"log":    appendDepsLog(current.Log, fmt.Sprintf("[批量重装] 开始执行（%d/%d）", index+1, len(ordered))),
 			})
 
+			dependencyReinstallIDs.Store(dep.ID, true)
 			dependencyInstallRunner(dep.ID, dep.Type, dep.Name)
+			dependencyReinstallIDs.Delete(dep.ID)
 		}
 	}(queue)
 
@@ -1486,6 +1498,19 @@ func installDependency(id uint, depType, name string) {
 	case model.DepTypePython:
 		var err error
 		cmd, err = service.NewPipInstallCommandForPythonVersion(pythonVersion, name)
+		// 用户点的重装，只要这个包装过就强制重装；普通安装只在「显示已安装、文件却不在」时才强制，
+		// 否则 pip 看到已安装就直接结束，什么都不会修（#208）。
+		// 放在构造完普通命令之后判断：构造时可能重建了坏掉的 venv，要看的是重建之后的状态。
+		_, isReinstall := dependencyReinstallIDs.Load(id)
+		forceReinstall := false
+		if err == nil && (isReinstall || service.PythonPackageFilesMissing(pythonVersion, name)) {
+			// 按当前版本装回去，不顺带升级；没装过的（例如上次安装失败后点重装）没有可强制的，仍走上面的普通安装。
+			var target string
+			target, forceReinstall = service.PythonForceReinstallTarget(pythonVersion, name)
+			if forceReinstall {
+				cmd, err = service.NewPipForceReinstallCommandForPythonVersion(pythonVersion, target)
+			}
+		}
 		if err != nil {
 			database.DB.Model(&model.Dependency{}).Where("id = ?", id).Updates(map[string]interface{}{
 				"status": model.DepStatusFailed,
@@ -1493,7 +1518,21 @@ func installDependency(id uint, depType, name string) {
 			})
 			return
 		}
-		cmd.Env = append(service.PipInstallEnv(service.AppendProxyEnv(os.Environ()), service.CurrentPipMirror()), "TMPDIR=/tmp")
+		pipEnv := append(service.PipInstallEnv(service.AppendProxyEnv(os.Environ()), service.CurrentPipMirror()), "TMPDIR=/tmp")
+		cmd.Env = pipEnv
+		if forceReinstall {
+			// 强制重装带了 --no-deps，接一步普通安装把可能缺的依赖补上；依赖齐全时 pip 自己就是空操作。
+			followUps = append(followUps, depFollowUpStep{
+				build: func() (*exec.Cmd, string, error) {
+					next, err := service.NewPipInstallCommandForPythonVersion(pythonVersion, name)
+					if err != nil {
+						return nil, "", err
+					}
+					next.Env = pipEnv
+					return next, "[强制重装完成，检查并补齐它的依赖]", nil
+				},
+			})
+		}
 		// playwright 装完接着把 Chromium 下到数据卷（#142）：网页安装、重装、一键安装都经过这里。
 		// 适用范围（只在容器、非 Alpine）由 service.PlaywrightBrowserDownloadApplies 判定。
 		if playwrightBrowserDownloadAppliesFunc(name) {

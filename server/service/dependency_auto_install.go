@@ -167,6 +167,15 @@ func InstallAutoDependency(candidate *AutoInstallCandidate, envVars map[string]s
 		pythonVersion := ResolvePythonVersionFromEnv(envVars)
 		candidate.PythonVersion = pythonVersion
 		cmd, err := NewPipInstallCommandForPythonVersion(pythonVersion, candidate.PackageName)
+		// 「显示已安装、文件却不在」时普通安装是空操作，脚本重试照样缺模块，改成强制重装（#208）。
+		// 放在构造完普通命令之后判断：构造时可能重建了坏掉的 venv，要看的是重建之后的状态。
+		filesMissing := err == nil && PythonPackageFilesMissing(pythonVersion, candidate.PackageName)
+		target := candidate.PackageName
+		if filesMissing {
+			// 缺文件的包一定有 dist-info，不用再看 installed；按原版本装回去，不顺带升级。
+			target, _ = PythonForceReinstallTarget(pythonVersion, candidate.PackageName)
+			cmd, err = NewPipForceReinstallCommandForPythonVersion(pythonVersion, target)
+		}
 		if err != nil {
 			return AutoInstallResult{Error: err.Error()}
 		}
@@ -178,7 +187,11 @@ func InstallAutoDependency(candidate *AutoInstallCandidate, envVars map[string]s
 		// --break-system-packages --user 重跑一次。
 		if err != nil && IsExternallyManagedError(out) {
 			retryFlags := []string{"--break-system-packages", "--user"}
-			retry, buildErr := NewPipInstallCommandForPythonVersionWithFlags(pythonVersion, candidate.PackageName, dedupFlags(retryFlags))
+			if filesMissing {
+				// 重试时也要强制重装，否则又变回空操作。
+				retryFlags = append(retryFlags, "--force-reinstall", "--no-deps")
+			}
+			retry, buildErr := NewPipInstallCommandForPythonVersionWithFlags(pythonVersion, target, dedupFlags(retryFlags))
 			if buildErr != nil {
 				return AutoInstallResult{Log: string(out), Error: buildErr.Error()}
 			}
@@ -333,6 +346,21 @@ func NewPipInstallCommandForPythonVersion(pythonVersion, packageName string) (*e
 		return nil, err
 	}
 	return spec.command(BuildPipInstallArgs(spec.extraFlags, packageName)), nil
+}
+
+// NewPipForceReinstallCommandForPythonVersion 构造强制重装命令：pip 认为「已安装」也重新装一遍（#208）。
+// --no-deps 只换这一个包，不把它的整棵依赖树都重装一遍。
+// 不能用下面的 WithFlags：它会用传入的 flags 替换掉走系统 pip 时自带的 --break-system-packages --user。
+func NewPipForceReinstallCommandForPythonVersion(pythonVersion, packageName string) (*exec.Cmd, error) {
+	if err := rejectOptionLikePackageName(packageName); err != nil {
+		return nil, err
+	}
+	spec, err := resolvePipCommandSpecForPythonVersion(pythonVersion, true)
+	if err != nil {
+		return nil, err
+	}
+	flags := append(append([]string{}, spec.extraFlags...), "--force-reinstall", "--no-deps")
+	return spec.command(BuildPipInstallArgs(flags, packageName)), nil
 }
 
 func NewPipInstallCommandForPythonVersionWithFlags(pythonVersion, packageName string, extraFlags []string) (*exec.Cmd, error) {
