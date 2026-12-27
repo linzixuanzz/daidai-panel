@@ -184,7 +184,7 @@ var registeredNotifyChannels = []NotifyChannelDefinition{
 			notifyInput("smtp_user", "邮箱账号", "user@example.com"),
 			notifyPassword("smtp_pass", "邮箱密码/授权码", "SMTP 授权码"),
 			notifyInput("to", "收件人", "多个收件人用逗号分隔").required(),
-			notifyInput("from", "发件人 (可选)", "留空则使用邮箱账号"),
+			notifyInput("from", "发件人 (可选)", "显示名称或邮箱地址，留空则使用邮箱账号"),
 		},
 	},
 	{

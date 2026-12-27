@@ -14,6 +14,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/mail"
 	"net/smtp"
 	"net/url"
 	"regexp"
@@ -535,9 +536,23 @@ func sendEmailWithFormat(cfg map[string]string, title, content, format string) e
 
 	// 邮件头的值里不能有换行：标题（可能来自任务名、脚本调用通知接口时传的 title）、发件人、收件人里混进 \r\n，
 	// 就能在报文里伪造新的头（如 Bcc 把通知抄送给别人），甚至提前结束头部改写正文。统一换成空格。
-	// 只改拼进报文头的这三个值；MAIL FROM / RCPT TO 用的 from、recipients 不动（net/smtp 自己会拒绝带换行的地址）。
+	// 只改拼进报文头的这三个值；RCPT TO 用的 recipients 不动（net/smtp 自己会拒绝带换行的地址）。
 	headerValue := strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ")
 	headerFrom, headerTo, headerSubject := headerValue.Replace(from), headerValue.Replace(to), headerValue.Replace(title)
+
+	// 信封发件人（MAIL FROM）必须是邮箱地址，填成「呆呆面板」这种显示名称会被服务器直接拒收（#207），
+	// 所以和邮件头 From 分开算。裸地址、留空（from 已回落成 user）、以及认不出来的写法都不进下面的分支，报文与以前逐字节一致。
+	envelopeFrom := from
+	if from != user {
+		if parsed, err := mail.ParseAddress(headerFrom); err == nil && parsed.Name != "" {
+			// 「名字 <地址>」：信封只用地址，名字按 RFC 2047 编码后放进邮件头。
+			envelopeFrom, headerFrom = parsed.Address, parsed.String()
+		} else if strings.Contains(user, "@") && !strings.Contains(headerFrom, "@") {
+			// 只填了名字：地址用邮箱账号。账号不是邮箱（内网中继的登录名）时没有地址可用，保持旧行为，
+			// 否则原来能用的 noreply 这类本地发件人会被换成登录名，From 头还会变成残缺的 <relay-user@>。
+			envelopeFrom, headerFrom = user, (&mail.Address{Name: headerFrom, Address: user}).String()
+		}
+	}
 
 	msg := fmt.Sprintf("From: %s\r\nTo: %s\r\nSubject: %s\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n%s",
 		headerFrom, headerTo, headerSubject, content)
@@ -550,9 +565,9 @@ func sendEmailWithFormat(cfg map[string]string, title, content, format string) e
 	}
 
 	if smtpImplicitSSLEnabled(cfg, port) {
-		return smtpSendMailWithImplicitTLS(addr, host, auth, from, recipients, []byte(msg))
+		return smtpSendMailWithImplicitTLS(addr, host, auth, envelopeFrom, recipients, []byte(msg))
 	}
-	return smtpSendMail(addr, auth, from, recipients, []byte(msg))
+	return smtpSendMail(addr, auth, envelopeFrom, recipients, []byte(msg))
 }
 
 func sendSMTPMailWithImplicitTLS(addr, host string, auth smtp.Auth, from string, to []string, msg []byte) error {

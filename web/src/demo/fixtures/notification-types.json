@@ -77,7 +77,7 @@
           "key": "from",
           "label": "发件人 (可选)",
           "widget": "input",
-          "placeholder": "留空则使用邮箱账号"
+          "placeholder": "显示名称或邮箱地址，留空则使用邮箱账号"
         }
       ]
     },
