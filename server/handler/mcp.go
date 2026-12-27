@@ -27,6 +27,8 @@ type MCPHandler struct {
 func NewMCPHandler(engine http.Handler) *MCPHandler {
 	// mcptools 不能反过来 import handler，版本号由这里写进去（initialize 响应的 serverInfo.version）。
 	mcptools.ServerVersion = Version
+	// 同理，隐藏日志与运行输出里的变量值要用到库里的值，也由这里注入（#205）。
+	mcptools.EnvValueSource = model.AllEnvValues
 	return &MCPHandler{engine: engine}
 }
 

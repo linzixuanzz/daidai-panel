@@ -3,6 +3,8 @@ package model
 import (
 	"strings"
 	"time"
+
+	"daidai-panel/database"
 )
 
 type EnvVar struct {
@@ -26,6 +28,14 @@ type EnvVar struct {
 
 func (EnvVar) TableName() string {
 	return "env_vars"
+}
+
+// AllEnvValues 取全部变量（启用和禁用都算）的原始值，给 MCP 隐藏日志与运行输出里的变量值用（#205）。
+// HTTP 模式（handler/mcp.go）与 stdio 模式（cmd/ddp/mcp.go）共用。
+func AllEnvValues() []string {
+	var values []string
+	database.DB.Model(&EnvVar{}).Pluck("value", &values)
+	return values
 }
 
 func SplitEnvGroups(value string) []string {

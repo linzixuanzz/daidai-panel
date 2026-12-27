@@ -125,7 +125,8 @@ async function handleCopy(text: string, successMessage: string) {
         开启后，Claude、Cursor 等支持 MCP 的 AI 客户端可以连上面板查任务、看日志。
         MCP 只接受「开放 API」页面创建的应用凭据（Basic app_key:app_secret 或应用令牌），不接受网页 / APP 的登录令牌；
         应用还要单独勾选「MCP 接入」权限（勾了「全部」也不算），能访问哪些模块由应用勾选的其它权限决定。
-        AI 通过 MCP 拿到的环境变量值一律遮蔽，需要明文请在网页端查看。
+        AI 通过 MCP 拿到的环境变量值一律遮蔽，需要明文请在网页端查看；
+        日志和运行输出里出现的变量值（不少于 8 个字符）也会换成 ******，但防不住脚本故意绕过。
       </template>
     </el-alert>
 
@@ -183,6 +184,7 @@ async function handleCopy(text: string, successMessage: string) {
         <span v-if="mutationsOn" class="form-hint">
           包括执行代码片段（run_code）、运行 / 保存 / 回滚脚本、新建和修改任务、新建和修改订阅，
           以及修改 NODE_OPTIONS 这类影响运行时的环境变量。打开它就等于允许 AI 在面板所在的服务器上执行任意代码。
+          运行输出里的环境变量值会隐藏，但防不住脚本故意把值编码后输出或发到外网，请只交给信任的 AI。
         </span>
         <span v-else class="form-hint">需要先打开「允许写入」，这一项才会生效。</span>
       </div>

@@ -136,7 +136,8 @@ func BuildServer(d Dispatcher, allowMutations, allowExec bool) *mcp.Server {
 func buildInstructions(allowMutations, allowExec bool) string {
 	base := "这是呆呆面板（定时任务、脚本、环境变量管理面板）的内置 MCP 服务。" +
 		"所有工具都经面板的开放接口执行，能访问哪些模块由当前应用的权限范围决定，没有权限时工具会返回错误。" +
-		"MCP 不返回环境变量明文：所有环境变量的值一律遮蔽（带 value_masked: true），需要明文请在面板网页端查看。"
+		"MCP 不返回环境变量明文：所有环境变量的值一律遮蔽（带 value_masked: true），需要明文请在面板网页端查看。" +
+		"日志正文与运行输出里出现的变量值会换成 ******（带 env_values_masked: true），那是被隐藏的变量值，不是脚本真的输出了星号。"
 	switch {
 	case allowExec:
 		return base + "当前开放查询、写入与执行代码类工具（运行代码与脚本、保存脚本、新建与修改任务和订阅等），执行前请先向用户确认；删除、覆盖这类操作不可撤销。"

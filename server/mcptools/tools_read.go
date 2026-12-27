@@ -22,7 +22,7 @@ func (t *toolset) registerReadTools(s *mcp.Server) {
 		"按 ID 查看一个定时任务的完整配置与状态。",
 		t.getTask)
 	addReadTool(s, "get_task_log", "查看任务最近一次日志",
-		"查看某个任务最近一次执行的日志正文；日志过长时只保留末尾（报错通常在最后）。",
+		"查看某个任务最近一次执行的日志正文；日志过长时只保留末尾（报错通常在最后）。其中的 ****** 是被隐藏的环境变量值。",
 		t.getTaskLog)
 	addReadTool(s, "list_task_labels", "查询任务标签",
 		"列出全部任务用过的自定义标签，以及各自挂在多少个任务上（count），按名称升序。"+
@@ -33,7 +33,7 @@ func (t *toolset) registerReadTools(s *mcp.Server) {
 		"分页查询任务执行记录，可按任务、结果（成功 / 失败 / 运行中 / 已终止）筛选，适合巡检失败任务。不含日志正文，正文用 get_log 查看。",
 		t.listLogs)
 	addReadTool(s, "get_log", "查看一条执行日志",
-		"按执行记录 ID 查看日志正文；过长时只保留末尾。",
+		"按执行记录 ID 查看日志正文；过长时只保留末尾。其中的 ****** 是被隐藏的环境变量值。",
 		t.getLog)
 	addReadTool(s, "list_envs", "查询环境变量",
 		"分页查询环境变量。MCP 不返回环境变量明文：所有变量的值一律遮蔽，并带 value_masked: true，需要明文请在面板网页端查看。"+
@@ -345,9 +345,13 @@ func (t *toolset) getLog(ctx context.Context, in logIDInput) (any, error) {
 func formatLogDetail(result map[string]any) map[string]any {
 	out := pickFields(result, "id", "task_id", "task_name", "command", "status", "duration", "started_at", "ended_at")
 	out["status_text"] = logStatusText(result["status"])
-	content := stringValue(result["content"])
+	// 先隐藏变量值再截断，顺序不能反（见 maskEnvValuesInText）
+	content, masked := maskEnvValuesInText(stringValue(result["content"]))
 	text, cut := tailText(content, contentBudget)
 	out["content"] = text
+	if masked {
+		out["env_values_masked"] = true
+	}
 	if cut {
 		out["content_truncated"] = fmt.Sprintf("日志共 %d 字节，只保留了末尾 %d 字节", len(content), len(text))
 	}

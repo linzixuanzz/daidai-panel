@@ -240,6 +240,40 @@ func TestRunMCPRequiresMCPScopedApp(t *testing.T) {
 	}
 }
 
+// #205：stdio 模式也要注入变量值的来源，漏了的话 ddp mcp 的日志与运行输出仍是明文。
+func TestRunMCPInjectsEnvValueSource(t *testing.T) {
+	testutil.SetupTestEnv(t)
+	clearMCPEnv(t)
+	if err := model.SetConfig(model.MCPEnabledConfigKey, "true"); err != nil {
+		t.Fatalf("enable mcp: %v", err)
+	}
+	app := testutil.MustCreateOpenApp(t, "stdio-env-source", "logs,mcp")
+	if err := database.DB.Create(&model.EnvVar{Name: "SITE_LOGIN", Value: "real-value-123", Enabled: true}).Error; err != nil {
+		t.Fatalf("create env: %v", err)
+	}
+	previousSource, previousStdin := mcptools.EnvValueSource, os.Stdin
+	t.Cleanup(func() { mcptools.EnvValueSource, os.Stdin = previousSource, previousStdin })
+	mcptools.EnvValueSource = nil
+
+	// stdin 换成空设备：服务一启动就读到 EOF，runMCP 随即正常返回，不用起子进程。
+	emptyInput, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatalf("open %s: %v", os.DevNull, err)
+	}
+	defer emptyInput.Close()
+	os.Stdin = emptyInput
+
+	if err := runMCP(&cliRuntime{cfg: config.C}, []string{"--app-key", app.AppKey, "--app-secret", "x", "--url", "http://127.0.0.1:1"}); err != nil {
+		t.Fatalf("stdin 结束后应当正常退出: %v", err)
+	}
+	if mcptools.EnvValueSource == nil {
+		t.Fatal("runMCP 应当设置 mcptools.EnvValueSource")
+	}
+	if got := mcptools.EnvValueSource(); !reflect.DeepEqual(got, []string{"real-value-123"}) {
+		t.Fatalf("取到的应当是库里的变量值，实际 %q", got)
+	}
+}
+
 const mcpStdioHelperEnv = "DDP_MCP_STDIO_HELPER"
 
 // TestMCPStdioHelperProcess 不是真正的用例：它只在 TestMCPStdioEndToEnd 拉起的子进程里运行，

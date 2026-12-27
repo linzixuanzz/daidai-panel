@@ -51,7 +51,7 @@ func (t *toolset) registerScriptWriteTools(s *mcp.Server) {
 	addExecTool(s, "run_code", "执行代码片段",
 		"直接执行一段代码并等待输出（最多约 50 秒），不需要先保存成脚本文件，适合 ls、md5sum、git status 这类一次性命令。"+
 			"language 可选 shell（或 bash）、python、javascript、node、typescript、go。工作目录是一个临时目录而不是脚本目录，"+
-			"脚本目录的绝对路径在环境变量 DAIDAI_SCRIPTS_DIR 里。到时仍在运行会返回 run_id，用 run_script 传同一个 run_id 可继续取输出或停止。代码以面板的权限执行。",
+			"脚本目录的绝对路径在环境变量 DAIDAI_SCRIPTS_DIR 里。到时仍在运行会返回 run_id，用 run_script 传同一个 run_id 可继续取输出或停止。输出里的 ****** 是被隐藏的环境变量值。代码以面板的权限执行。",
 		writeHints{destructive: true, openWorld: true}, t.runCode)
 	addExecTool(s, "rollback_script", "回滚脚本版本",
 		"把脚本内容恢复成某个历史版本（id 来自 list_script_versions），当前内容被覆盖；回滚本身也会记一个新版本，可以再回滚回来。",

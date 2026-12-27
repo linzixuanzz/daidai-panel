@@ -55,7 +55,7 @@ func (t *toolset) registerWriteTools(s *mcp.Server) {
 		"写入脚本文件：不存在则新建，存在则整体覆盖（面板会保留历史版本，可在网页端回滚）。",
 		writeHints{destructive: true, idempotent: true}, t.saveScript)
 	addExecTool(s, "run_script", "运行脚本",
-		"调试运行一个脚本并等待输出（最多约 50 秒）；到时仍在运行会返回 run_id，用同一个 run_id 再调用可继续取输出，加 stop: true 可停止。run_code 返回的 run_id 也可以在这里续取或停止。",
+		"调试运行一个脚本并等待输出（最多约 50 秒）；到时仍在运行会返回 run_id，用同一个 run_id 再调用可继续取输出，加 stop: true 可停止。run_code 返回的 run_id 也可以在这里续取或停止。输出里的 ****** 是被隐藏的环境变量值。",
 		writeHints{destructive: true, openWorld: true}, t.runScript)
 }
 
@@ -397,7 +397,8 @@ func scriptRunOutput(runID string, data map[string]any, done bool) map[string]an
 	for _, line := range lines {
 		parts = append(parts, stringValue(line))
 	}
-	output := strings.Join(parts, "\n")
+	// 拼成整段再隐藏变量值（多行的值跨着好几行），并且要在截断之前，见 maskEnvValuesInText
+	output, masked := maskEnvValuesInText(strings.Join(parts, "\n"))
 	text, cut := tailText(output, contentBudget)
 
 	out := map[string]any{
@@ -406,6 +407,9 @@ func scriptRunOutput(runID string, data map[string]any, done bool) map[string]an
 		"status":    data["status"],
 		"exit_code": data["exit_code"],
 		"output":    text,
+	}
+	if masked {
+		out["env_values_masked"] = true
 	}
 	if cut {
 		out["output_truncated"] = fmt.Sprintf("输出共 %d 字节，只保留了末尾 %d 字节", len(output), len(text))

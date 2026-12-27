@@ -447,6 +447,41 @@ func TestMCPListEnvsMasksAllValuesEndToEnd(t *testing.T) {
 	}
 }
 
+// #205：应用没勾 envs，也能从日志正文里看到变量的真实值 —— 日志里的值要换成 ******（禁用的变量也算）。
+func TestMCPGetLogMasksEnvValuesEndToEnd(t *testing.T) {
+	testutil.SetupTestEnv(t)
+	engine := newMCPTestEngine(t)
+	setMCPSwitches(t, true, false)
+	app := testutil.MustCreateOpenApp(t, "mcp-log-app", "logs,mcp")
+	for _, name := range []string{"SITE_LOGIN", "SITE_LOGIN_OLD"} {
+		env := model.EnvVar{Name: name, Value: "real-value-of-" + name, Enabled: true}
+		if err := database.DB.Create(&env).Error; err != nil {
+			t.Fatalf("create env: %v", err)
+		}
+	}
+	// Enabled 带数据库默认值 true，建的时候写 false 会被忽略，要单独更新一次
+	if err := database.DB.Model(&model.EnvVar{}).Where("name = ?", "SITE_LOGIN_OLD").Update("enabled", false).Error; err != nil {
+		t.Fatalf("disable env: %v", err)
+	}
+	task := createMCPTestTask(t, "mcp-log-task")
+	status := model.LogStatusSuccess
+	entry := model.TaskLog{TaskID: task.ID, Status: &status, StartedAt: time.Now(),
+		Content: "login=real-value-of-SITE_LOGIN\nold=real-value-of-SITE_LOGIN_OLD\ndone"}
+	if err := database.DB.Create(&entry).Error; err != nil {
+		t.Fatalf("create task log: %v", err)
+	}
+
+	session := connectMCPSession(t, engine, mcpBasicAuth(app.AppKey, app.AppSecret))
+	result, text := mcpCallText(t, session, "get_log", map[string]any{"id": entry.ID})
+	if result.IsError {
+		t.Fatalf("get_log 不应失败: %s", text)
+	}
+	if strings.Contains(text, "real-value-of") || !strings.Contains(text, `login=******\nold=******\ndone`) ||
+		!strings.Contains(text, `"env_values_masked":true`) {
+		t.Fatalf("日志正文里的变量值应当换成 ******，实际: %s", text)
+	}
+}
+
 // 两个开关每次请求现读：设置页改完，下一个请求立即生效、不用重启。
 // 顺带覆盖开放 API 应用令牌走 Bearer 的正常路径（其余用例的 Bearer 都是登录令牌）。
 func TestMCPSwitchesTakeEffectPerRequestWithAppBearerToken(t *testing.T) {

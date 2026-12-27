@@ -123,6 +123,8 @@ func runMCP(rt *cliRuntime, args []string) error {
 	allowExec := allowMutations && model.GetRegisteredConfigBool(model.MCPAllowExecConfigKey)
 
 	mcptools.ServerVersion = handler.Version
+	// 隐藏日志与运行输出里的变量值（#205），与 HTTP 模式同一个来源；这里也只是读库。
+	mcptools.EnvValueSource = model.AllEnvValues
 	dispatcher := &mcpSwitchGuard{inner: mcptools.NewRemoteDispatcher(baseURL, opts.appKey, opts.appSecret, nil), appKey: opts.appKey}
 	server := mcptools.BuildServer(dispatcher, allowMutations, allowExec)
 

@@ -1,6 +1,11 @@
 package mcptools
 
-import "strings"
+import (
+	"encoding/json"
+	"sort"
+	"strings"
+	"unicode/utf8"
+)
 
 // 敏感环境变量的判定规则，与网页端 web/src/utils/envSecret.ts（issue #127）是同一份定义。
 // 两边的测试向量必须一致：改任何一边都要同步另一边，并同时更新 envsecret_test.go 与前端的两组名单。
@@ -85,4 +90,60 @@ func MaskEnvValue(value string) string {
 		return string(runes[:3]) + "******" + string(runes[len(runes)-3:])
 	}
 	return "********"
+}
+
+// EnvValueSource 返回环境变量页里全部变量（含禁用的）的原始值，供 maskEnvValuesInText 替换用。
+// 本包按设计不碰数据库，所以和 ServerVersion 一样由调用方在启动时写入（handler.NewMCPHandler 与 cmd/ddp 的 runMCP）。
+// 每次工具调用现取、不做缓存：变量刚改完，下一次调用就要按新值替换。为 nil 时不做任何替换。
+var EnvValueSource func() []string
+
+// minMaskedEnvValueRunes 是参与替换的最短长度（按字符数）。
+// 再短的值（1、true、python3）在正常日志里到处都是，替换了日志就没法看了。
+const minMaskedEnvValueRunes = 8
+
+// maskEnvValuesInText 把日志正文 / 运行输出里出现的环境变量值换成固定的 ******（#205），第二个返回值表示有没有换过。
+//
+// 起因：list_envs 早就遮蔽了值，但 AI 写一段打印变量的代码跑一下、或者看一眼任务日志，明文照样进它的上下文。
+// 这只防「正常干活时顺带看到」，防不住故意绕过：脚本把值倒序、编码、拆开再输出就认不出来了。
+//
+// 只给日志正文与运行输出用，不要挪到 renderOutput 做成统一过滤：脚本内容、任务命令、订阅地址是
+// 「读出来改一改再写回去」的字段，打了码再被 AI 原样保存，真实内容就被星号覆盖了。
+// 调用方必须先替换、再 tailText 截断：反过来的话，跨在截断点上的值会露出后半截。
+func maskEnvValuesInText(text string) (string, bool) {
+	if EnvValueSource == nil {
+		return text, false
+	}
+	seen := map[string]bool{}
+	var needles []string
+	for _, value := range EnvValueSource() {
+		// 整段之外还要认其中一段：conc / desi 按 & 分账号，脚本拿到、打印的往往只是一段；多行值同理按行认。
+		segments := append([]string{value}, strings.Split(value, "&")...)
+		// 面板分账号还认 && 分隔和 JSON 字符串数组（service.splitTaskEnvValues），脚本拿到的是其中一项，也要认。
+		segments = append(segments, strings.Split(value, "&&")...)
+		var accounts []string
+		if json.Unmarshal([]byte(value), &accounts) == nil {
+			segments = append(segments, accounts...)
+		}
+		for _, segment := range segments {
+			for _, piece := range append([]string{segment}, strings.Split(segment, "\n")...) {
+				piece = strings.TrimSpace(piece)
+				if utf8.RuneCountInString(piece) < minMaskedEnvValueRunes || seen[piece] {
+					continue
+				}
+				seen[piece] = true
+				needles = append(needles, piece)
+				// 同名多条合并注入时，值里的 \ 会被写成 \\（service.escapeTaskEnvValue），脚本打印出来的是转义后的样子。
+				if strings.Contains(piece, `\`) {
+					needles = append(needles, strings.ReplaceAll(piece, `\`, `\\`))
+				}
+			}
+		}
+	}
+	// 长的先换：一个值是另一个的前缀时，先换短的会留下长值的尾巴。
+	sort.Slice(needles, func(i, j int) bool { return len(needles[i]) > len(needles[j]) })
+	masked := text
+	for _, needle := range needles {
+		masked = strings.ReplaceAll(masked, needle, "******")
+	}
+	return masked, masked != text
 }
