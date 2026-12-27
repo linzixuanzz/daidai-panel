@@ -2478,10 +2478,6 @@ html[data-dd-motion="rich"] .dash-screen-bar__dot {
     .dash-bento .dash-item {
       grid-column: span 12;
     }
-
-    .dash-kpis {
-      grid-template-columns: repeat(4, minmax(0, 1fr));
-    }
   }
 }
 
@@ -2490,10 +2486,21 @@ html[data-dd-motion="rich"] .dash-screen-bar__dot {
     .dash-bento .dash-item {
       grid-column: span 12;
     }
+  }
+}
 
-    .dash-kpis {
-      grid-template-columns: repeat(4, minmax(0, 1fr));
-    }
+// 单列布局下 KPI 一排 4 列，必须带 min-width: 901px（#204）：v4.0.11 给这两条加上 .dashboard-page 前缀后，
+// 优先级高过了下面 ≤900px 的 2 列规则，手机上 4 张卡被挤成一排、标题逐字竖排。
+// 用宽度区间错开，≤900px 时这两条根本不参与，不要再并回上面只有 max-width 的媒体查询里。
+@media (min-width: 901px) and (max-width: 1280px) {
+  .dashboard-page:not(.is-screen) .dash-kpis {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 901px) and (max-width: 1024px) {
+  .dashboard-page.is-screen .dash-kpis {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
   }
 }
 

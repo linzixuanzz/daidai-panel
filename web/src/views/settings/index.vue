@@ -619,11 +619,11 @@ watch(
   align-items: start;
 }
 
-// 概览主区：单列水平居中并限宽；入场动效仅由子卡各自的 .dd-rise 承担，外层不再叠动画
+// 概览主区：单列占满内容区，与下方「系统概况」等卡同宽（#204，不要再加限宽）；
+// 入场动效仅由子卡各自的 .dd-rise 承担，外层不再叠动画
 .overview-grid {
   display: grid;
-  grid-template-columns: minmax(0, 720px);
-  justify-content: center;
+  grid-template-columns: minmax(0, 1fr);
   margin-bottom: 16px;
 }
 
@@ -692,9 +692,6 @@ watch(
 }
 
 @media (max-width: 768px) {
-  // 手机端「产品与版本」卡占满整行
-  .overview-grid { grid-template-columns: minmax(0, 1fr); }
-
   // 移动端标签改原生触控横滑：隐藏 EP 两侧翻页箭头、清零 scrollable 留白并复位 nav 位移
   :deep(.el-tabs__header) {
     padding-left: 0;
