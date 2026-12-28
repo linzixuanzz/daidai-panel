@@ -16,16 +16,17 @@ func TestNotifyResultChecksPassWhenUndeterminable(t *testing.T) {
 		"wecom":      checkWecomStyleResult,
 		"feishu":     checkFeishuResult,
 		"telegram":   checkTelegramResult,
+		"wxpusher":   checkWxPusherResult,
 	}
 
 	undeterminable := map[string]string{
-		"空响应":      "",
-		"纯文本":      "success",
-		"HTML":     "<html><body>ok</body></html>",
-		"JSON 数组":  `[{"code":999}]`,
-		"非法 JSON":  `{"code":`,
-		"缺少业务码字段":  `{"data":{"id":"abc"}}`,
-		"业务码是对象":   `{"code":{"nested":1}}`,
+		"空响应":       "",
+		"纯文本":       "success",
+		"HTML":      "<html><body>ok</body></html>",
+		"JSON 数组":   `[{"code":999}]`,
+		"非法 JSON":   `{"code":`,
+		"缺少业务码字段":   `{"data":{"id":"abc"}}`,
+		"业务码是对象":    `{"code":{"nested":1}}`,
 		"业务码是不可解析串": `{"code":"not-a-number"}`,
 	}
 
@@ -96,5 +97,45 @@ func TestFeishuCheckIgnoresAbsentFieldForm(t *testing.T) {
 	}
 	if err := checkFeishuResult([]byte(`{"code":0,"msg":"success","data":{}}`)); err != nil {
 		t.Fatalf("只有新版字段的成功响应不应报错：%v", err)
+	}
+}
+
+// 顶层结果和逐目标受理结果是两层独立的判断。自建网关缺失字段时保持保守校验。
+func TestWxPusherResult(t *testing.T) {
+	cases := []struct {
+		name      string
+		body      string
+		wantError string
+	}{
+		{"只有业务码", `{"code":1000}`, ""},
+		{"只有成功标记", `{"success":true}`, ""},
+		{"全部受理", `{"success":true,"code":1000,"data":[{"code":1000},{"code":"1000"}]}`, ""},
+		{"结果类型未知", `{"code":1000,"data":{"code":1001}}`, ""},
+		{"缺少明确失败码", `{"code":1000,"data":[null,{},{"code":"unknown"}]}`, ""},
+		{"顶层明确失败", `{"code":"1001","success":true,"msg":"private"}`, "1001"},
+		{"失败标记", `{"code":1000,"success":false,"msg":"private"}`, "success=false"},
+		{"部分未受理", `{"success":true,"code":1000,"data":[{"code":1000},{"code":1001,"uid":"private","status":"private"}]}`, "1/2"},
+		{"定位失败项", `{"code":1000,"data":[{"uid":"private","code":1000},{"topicId":42,"code":"1002"}]}`, "第 2 项，code=1002"},
+		{"仅逐项失败标记", `{"success":true,"data":[{"success":false}]}`, "第 1 项，success=false"},
+		{"逐项失败标记与业务码冲突", `{"code":1000,"data":[{"code":1000,"success":false}]}`, "1/1"},
+		{"逐项标记类型未知", `{"code":1000,"data":[{"success":"false"},{"status":"unknown"}]}`, ""},
+		{"全部未受理", `{"code":1000,"data":[{"code":"1001"},{"code":1002}]}`, "2/2"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkWxPusherResult([]byte(tc.body))
+			if tc.wantError == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+				t.Fatalf("期望错误包含 %q，实际为 %v", tc.wantError, err)
+			}
+			if strings.Contains(err.Error(), "private") {
+				t.Fatal("错误信息不应包含原始响应中的收件人或消息信息")
+			}
+		})
 	}
 }

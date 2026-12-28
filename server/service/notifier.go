@@ -1877,23 +1877,56 @@ func sendWxPusherWithFormat(cfg map[string]string, title, content, format string
 	}
 	defer resp.Body.Close()
 
-	respBody, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode >= 400 {
-		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(respBody))
+		return fmt.Errorf("WxPusher 发送失败: HTTP %d", resp.StatusCode)
+	}
+	// 不把截断的 JSON 当成无法判断的成功响应。
+	const maxResponseSize = 1 << 20
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize+1))
+	if err != nil || len(respBody) > maxResponseSize {
+		return fmt.Errorf("WxPusher 响应读取不完整，无法确认受理结果")
+	}
+	return checkWxPusherResult(respBody)
+}
+
+// WxPusher 顶层成功时仍可能有 UID 或主题未受理。逐项 code=1000 只代表已创建发送任务。
+// 错误会写入日志和面板，避免回显可能含收件人信息的 msg、status 或原始响应。
+func checkWxPusherResult(body []byte) error {
+	payload, ok := parseNotifyResponseObject(body)
+	if !ok {
+		return nil
+	}
+	if reason := wxPusherRejection(payload); reason != "" {
+		return fmt.Errorf("WxPusher 发送失败（%s）", reason)
 	}
 
-	var result struct {
-		Success bool   `json:"success"`
-		Code    int    `json:"code"`
-		Msg     string `json:"msg"`
-	}
-	if err := json.Unmarshal(respBody, &result); err == nil {
-		if !result.Success && result.Code != 1000 {
-			return fmt.Errorf("WxPusher 发送失败: %s", strings.TrimSpace(result.Msg))
+	results, _ := payload["data"].([]interface{})
+	failed := 0
+	var firstFailure string
+	for i, result := range results {
+		item, _ := result.(map[string]interface{})
+		if reason := wxPusherRejection(item); reason != "" {
+			if failed == 0 {
+				firstFailure = fmt.Sprintf("第 %d 项，%s", i+1, reason)
+			}
+			failed++
 		}
 	}
-
+	if failed > 0 {
+		return fmt.Errorf("WxPusher 有 %d/%d 个推送目标未受理（首个失败结果为%s），请仅重试未受理目标", failed, len(results), firstFailure)
+	}
 	return nil
+}
+
+// 逐项以 code 标识受理结果。兼容网关显式返回的布尔失败标记，不从 status 文案推断。
+func wxPusherRejection(result map[string]interface{}) string {
+	if code, ok := notifyResponseNumber(result["code"]); ok && code != 1000 {
+		return fmt.Sprintf("code=%g", code)
+	}
+	if success, ok := result["success"].(bool); ok && !success {
+		return "success=false"
+	}
+	return ""
 }
 
 func resolveWecomAppEndpoint(cfg map[string]string, fallbackURL, path string) string {
