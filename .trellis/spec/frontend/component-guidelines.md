@@ -1057,6 +1057,17 @@ const currentChannelFields = computed(() =>
 
 ---
 
+## Scenario: 日志按账号过滤（`DdAccountFilter.vue`，v4.0.6 #191 / v4.1.4 #211）
+
+- 四处共用一条过滤条 `web/src/components/ui/DdAccountFilter.vue`：任务页日志弹窗 `LogViewer.vue`、执行日志页的详情弹窗与文件预览弹窗（`views/logs/index.vue`）、任务页「日志文件」弹窗 `LogFileBrowser.vue`。
+  新增看日志的界面时直接复用它，正文走 `createTerminalLineBuffer`，不要再手写 `\r` 折叠。
+- 判据只有行首的 `[变量名#序号] `，由服务端 `conc` 写入，出现 ≥2 个不同序号才显示。`desi` 是一个进程处理几个账号，日志没有标记，**不出现过滤条是预期行为**，不要靠脚本自己打印的「账号1」去猜。
+- 实际生效的过滤要再判一次：序号少于 2 个、或选中的序号不在了，按「全部」显示；否则过滤条藏起来了、正文却还被过滤，用户切不回去。
+- 默认「全部」（用户拍板，不默认 `#1`：别的账号报错会被漏看）。只在「打开」那一步复位；执行日志详情的 `resetDetailBuffer()` 在正文到达时还会再调一次，复位不能放进去。
+- 行数、字节数、复制、下载都是完整日志，不跟过滤走。
+- `LogFileBrowser.vue` 渲染整份文件（`visibleChunks(0, tag)`），没有 5000 行封顶。
+- 过滤条放在滚动容器外面，正文滚动时才一直可见；`--viewer-border-soft` 只有任务页日志弹窗提供，其它弹窗走回退色。
+
 ## Scenario: 日志窗口的实时流状态机（`done` / `waitingForLog` / 换代）
 
 > v3.2.8 把「打开排队中的任务只看到上一次运行的日志」「重连退避期间头部闪已完成」一并收口时定的口径。
@@ -1379,7 +1390,8 @@ export function resetListPreferencesCache(): void
     （实时数据都先经 `markRunning`；静态正文每个会话只写这一次，切回前台补拉只在正文为空时才发），所以不会把正在读的人拽走。
     以后在实时会话里绕过 `markRunning` 渲染正文、或给已渲染的静态正文加刷新，就会打破它。
   - 两处「日志文件」查看（`LogFileBrowser.vue` 的右侧 `<pre>`、执行日志页的日志文件弹窗）：内容写入后 `nextTick` 里按开关贴底。
-    执行日志页那个弹窗的正文不自己滚，滚动的是它的父元素 `.el-dialog__body`。
+    滚动容器都是正文自己（`.content-text` / `fileContentRef` 指向的 `.detail-log`），不是父元素：执行日志页的预览弹窗 body 是 `overflow: hidden` 的纵向 flex。
+    v4.0 改布局后代码仍写 `parentElement.scrollTop`，贴底静默失效到 v4.1.4 才修；改弹窗布局时要连滚动容器一起核对，验收看 `scrollTop` 真的变了。
   - 依赖、订阅的日志不接。
 - 执行日志页、个人设置页挂载时都 `ensure`；任务页本来就 ensure，`LogViewer` / `LogFileBrowser` 同步读缓存即可。
 - 个人设置「日志查看」卡**点击就写**：点的是已选中的那一档也 `setListPreference`；仍不挂 watch（理由同上面的「只在用户动作里 set」）。
