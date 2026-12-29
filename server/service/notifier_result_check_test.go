@@ -101,6 +101,7 @@ func TestFeishuCheckIgnoresAbsentFieldForm(t *testing.T) {
 }
 
 // 顶层结果和逐目标受理结果是两层独立的判断。自建网关缺失字段时保持保守校验。
+// 顶层失败要带上 msg 里的原因；逐项失败不回显 uid / status（用 private 标记）。
 func TestWxPusherResult(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -112,8 +113,8 @@ func TestWxPusherResult(t *testing.T) {
 		{"全部受理", `{"success":true,"code":1000,"data":[{"code":1000},{"code":"1000"}]}`, ""},
 		{"结果类型未知", `{"code":1000,"data":{"code":1001}}`, ""},
 		{"缺少明确失败码", `{"code":1000,"data":[null,{},{"code":"unknown"}]}`, ""},
-		{"顶层明确失败", `{"code":"1001","success":true,"msg":"private"}`, "1001"},
-		{"失败标记", `{"code":1000,"success":false,"msg":"private"}`, "success=false"},
+		{"顶层明确失败", `{"code":"1001","success":true,"msg":"appToken不正确"}`, "WxPusher 发送失败（code=1001）：appToken不正确"},
+		{"失败标记", `{"code":1000,"success":false,"msg":"appToken不正确"}`, "WxPusher 发送失败（success=false）：appToken不正确"},
 		{"部分未受理", `{"success":true,"code":1000,"data":[{"code":1000},{"code":1001,"uid":"private","status":"private"}]}`, "1/2"},
 		{"定位失败项", `{"code":1000,"data":[{"uid":"private","code":1000},{"topicId":42,"code":"1002"}]}`, "第 2 项，code=1002"},
 		{"仅逐项失败标记", `{"success":true,"data":[{"success":false}]}`, "第 1 项，success=false"},
@@ -137,5 +138,13 @@ func TestWxPusherResult(t *testing.T) {
 				t.Fatal("错误信息不应包含原始响应中的收件人或消息信息")
 			}
 		})
+	}
+}
+
+// 顶层失败但没有 msg 时只给业务码，不留一个空的「：」。
+func TestWxPusherTopLevelFailureWithoutMessage(t *testing.T) {
+	err := checkWxPusherResult([]byte(`{"code":1001,"data":null,"success":false}`))
+	if err == nil || err.Error() != "WxPusher 发送失败（code=1001）" {
+		t.Fatalf("没有 msg 时应当只显示业务码，实际为 %v", err)
 	}
 }

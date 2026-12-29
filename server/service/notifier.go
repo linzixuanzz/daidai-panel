@@ -1890,13 +1890,18 @@ func sendWxPusherWithFormat(cfg map[string]string, title, content, format string
 }
 
 // WxPusher 顶层成功时仍可能有 UID 或主题未受理。逐项 code=1000 只代表已创建发送任务。
-// 错误会写入日志和面板，避免回显可能含收件人信息的 msg、status 或原始响应。
+// 错误会写入日志和面板，两层的回显口径不同：
+// 顶层失败是整个请求被拒，不同原因的 code 都是 1001，只有 msg（如「appToken不正确」）说得清错在哪，所以要带上；
+// 逐项结果里的 status、uid 可能含收件人信息，只给序号和业务码，不回显原文。
 func checkWxPusherResult(body []byte) error {
 	payload, ok := parseNotifyResponseObject(body)
 	if !ok {
 		return nil
 	}
 	if reason := wxPusherRejection(payload); reason != "" {
+		if message := notifyResponseMessage(payload, "msg"); message != "" {
+			return fmt.Errorf("WxPusher 发送失败（%s）：%s", reason, message)
+		}
 		return fmt.Errorf("WxPusher 发送失败（%s）", reason)
 	}
 
