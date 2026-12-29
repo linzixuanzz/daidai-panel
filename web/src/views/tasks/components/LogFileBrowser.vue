@@ -5,11 +5,12 @@ import { ensureListPreferencesLoaded, readListPreference, type LogFontSize } fro
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useAuthStore } from '@/stores/auth'
 import { useResponsive } from '@/composables/useResponsive'
-import { ansiToHtml, normalizeAnsi } from '@/utils/ansi'
+import { createTerminalLineBuffer } from '@/utils/ansi'
 import { canOperate } from '@/utils/roles'
 import { toDateRangeParams } from '@/utils/datetime'
 import { startRawLogDownload } from '@/utils/rawLogDownload'
 import { extractError } from '@/utils/error'
+import DdAccountFilter from '@/components/ui/DdAccountFilter.vue'
 import DdSplitButton from '@/components/ui/DdSplitButton.vue'
 import type { SplitButtonItem } from '@/components/ui/DdSplitButton.vue'
 
@@ -34,7 +35,12 @@ const loading = ref(false)
 const selectedFile = ref<string | null>(null)
 const checkedFileKeys = ref<string[]>([])
 const checkedFileKeySet = computed(() => new Set(checkedFileKeys.value))
-const fileContent = ref('')
+// 正文走与日志弹窗同一套行缓冲：\n / \r\n / 裸 \r 的折叠口径一致，还能按账号序号过滤（issue #211）。
+// 行缓冲是普通对象，靠 fileRevision 计数接进 Vue 的响应式
+const fileBuffer = createTerminalLineBuffer()
+const fileRevision = ref(0)
+// 选中的账号序号，null = 全部
+const accountFilter = ref<number | null>(null)
 const contentLoading = ref(false)
 // #203：日志文件预览跟随已保存的日志字号偏好
 const logFontSize = ref<LogFontSize>(readListPreference('log_font_size'))
@@ -100,51 +106,29 @@ const archiveItems = computed<SplitButtonItem[]>(() => {
   ]
 })
 
-const renderedFileContent = computed(() => {
-  let currentLine = ''
-  let pendingCarriageReturn = false
-  const lines: string[] = []
-
-  for (let i = 0; i < fileContent.value.length; i++) {
-    const char = fileContent.value[i]
-    if (char === '\r') {
-      if (fileContent.value[i + 1] === '\n') {
-        lines.push(currentLine)
-        currentLine = ''
-        pendingCarriageReturn = false
-        i++
-        continue
-      }
-      // 裸 \r 代表光标回到行首；等后续普通字符到来时再覆盖当前行。
-      // 这样日志文件预览和实时日志弹窗的进度条显示保持一致。
-      pendingCarriageReturn = true
-      continue
-    }
-
-    if (char === '\n') {
-      lines.push(currentLine)
-      currentLine = ''
-      pendingCarriageReturn = false
-      continue
-    }
-
-    if (pendingCarriageReturn) {
-      currentLine = ''
-      pendingCarriageReturn = false
-    }
-    currentLine += char
-  }
-
-  if (currentLine !== '' || lines.length === 0) {
-    lines.push(currentLine)
-  }
-
-  return lines.join('\n')
+const accountTags = computed(() => {
+  void fileRevision.value
+  return fileBuffer.accountTags()
 })
 
+// 窗口传 0：这里一直是渲染整份文件，不做 5000 行封顶。
+// 写满的块自带结尾换行、当前行自带前导换行，直接拼接就是完整正文。
 const renderedFileHtml = computed(() => {
-  return ansiToHtml(normalizeAnsi(renderedFileContent.value))
+  void fileRevision.value
+  // 与 LogViewer.vue 同一口径：序号少于 2 个（过滤条不显示）或选中的序号不在了，就按「全部」
+  const tags = accountTags.value
+  const tag = accountFilter.value !== null && tags.length >= 2 && tags.includes(accountFilter.value)
+    ? accountFilter.value
+    : null
+  return fileBuffer.visibleChunks(0, tag).map(chunk => chunk.html).join('') + fileBuffer.pendingLineHtml(tag)
 })
+
+// 清空正文并把账号过滤复位成「全部」：换文件、换任务、关弹窗、删掉正在看的文件都走这里
+function resetFileContent() {
+  fileBuffer.reset()
+  accountFilter.value = null
+  fileRevision.value++
+}
 
 watch(() => [props.visible, props.taskId] as const, ([visible, taskId]) => {
   checkedFileKeys.value = []
@@ -154,13 +138,13 @@ watch(() => [props.visible, props.taskId] as const, ([visible, taskId]) => {
       logFontSize.value = readListPreference('log_font_size')
     })
     selectedFile.value = null
-    fileContent.value = ''
+    resetFileContent()
     void loadLogFiles()
   } else {
     loadSeq++
     logFiles.value = []
     selectedFile.value = null
-    fileContent.value = ''
+    resetFileContent()
   }
 })
 
@@ -206,7 +190,10 @@ async function viewFile(file: any) {
   contentLoading.value = true
   try {
     const res = await taskApi.logFileContent(props.taskId!, filename, file.path)
-    fileContent.value = res.content || ''
+    // 等新正文到了再连清带写：点击时就清空的话，正文会先塌成一行，滚动位置被夹回顶部
+    resetFileContent()
+    fileBuffer.append(res.content || '')
+    fileRevision.value++
     // #147：账户偏好「打开已结束的日志时定位到底部」对日志文件同样生效（任务页挂载时已 ensure 过，这里同步读缓存）。
     // 关着什么都不做，保持原样：沿用上一个文件的滚动位置。
     if (readListPreference('log_open_at_bottom')) {
@@ -217,7 +204,7 @@ async function viewFile(file: any) {
     }
   } catch {
     ElMessage.error('加载文件内容失败')
-    fileContent.value = ''
+    resetFileContent()
   } finally {
     contentLoading.value = false
   }
@@ -329,7 +316,7 @@ async function deleteFile(file: any) {
     loadLogFiles()
     if (selectedFile.value === fileKey) {
       selectedFile.value = null
-      fileContent.value = ''
+      resetFileContent()
     }
   } catch {}
 }
@@ -441,13 +428,15 @@ function handleClose() {
           <el-icon :size="48" color="var(--dd-text-3)"><Document /></el-icon>
           <span>选择文件查看内容</span>
         </div>
-        <pre
-          v-else
-          ref="contentTextRef"
-          class="content-text dd-log-surface"
-          :class="logFontSizeClass"
-          v-html="renderedFileHtml || '(空文件)'"
-        ></pre>
+        <template v-else>
+          <DdAccountFilter v-model="accountFilter" class="file-account-filter" :tags="accountTags" />
+          <pre
+            ref="contentTextRef"
+            class="content-text dd-log-surface"
+            :class="logFontSizeClass"
+            v-html="renderedFileHtml || '(空文件)'"
+          ></pre>
+        </template>
       </div>
     </div>
     <!-- 移动端全屏时关闭入口放右下角（v3.3.1，issue #143 F2）：右上角 × 离拇指最远，iOS 上还曾被顶栏整块盖住。
@@ -586,6 +575,12 @@ function handleClose() {
   overflow: hidden;
   display: flex;
   flex-direction: column;
+
+  // 过滤条左右边距与正文的 12px 对齐；嵌在 .file-content 里写是为了特异性高过组件自己的 padding（含移动端那条）
+  .file-account-filter {
+    padding-left: 12px;
+    padding-right: 12px;
+  }
 }
 
 .content-placeholder {

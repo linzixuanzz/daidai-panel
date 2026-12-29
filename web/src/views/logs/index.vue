@@ -18,6 +18,7 @@ import { formatDateTime, toDateRangeParams } from '@/utils/datetime'
 import { scrollListToTop } from '@/utils/scrollToTop'
 // 移动端纯图标按钮走 el-button 的 :icon prop，要拿到组件对象本身，所以显式局部引入（不依赖 main.ts 的全局注册）
 import { Close, Delete, Download, Operation, Refresh } from '@element-plus/icons-vue'
+import DdAccountFilter from '@/components/ui/DdAccountFilter.vue'
 import DdDateRangePicker from '@/components/ui/DdDateRangePicker.vue'
 import DdMoreMenu from '@/components/ui/DdMoreMenu.vue'
 import DdSplitButton from '@/components/ui/DdSplitButton.vue'
@@ -83,8 +84,8 @@ const selectedLogFileKeySet = computed(() => new Set(selectedLogFileKeys.value))
 let logFilesLoadSeq = 0
 let syncingLogFilesTable = false
 const showFileContent = ref(false)
-// 日志文件内容弹窗里的正文。它自己不滚：这个弹窗的 body 不是 flex 容器，正文按内容撑高，
-// 真正滚动的是它的父元素 .el-dialog__body（全局样式给了 overflow:auto）
+// 日志文件内容弹窗里的正文，它自己就是滚动容器：弹窗 body 是 overflow:hidden 的纵向 flex（见样式 .log-file-content-dialog），
+// 所以放在它上面的账号过滤条不会跟着滚走
 const fileContentRef = ref<HTMLElement>()
 const fileContentName = ref('')
 // 当前预览的日志文件，换「下载原始文件」票据时要用它的定位参数
@@ -158,9 +159,12 @@ const someSelectedOnPage = computed(() => selectedIds.value.length > 0 && !allSe
 const detailBuffer = createTerminalLineBuffer()
 const detailRevision = ref(0)
 const detailExpanded = ref(false)
+// 按账号过滤（issue #211）：conc 每行带 `[变量名#序号] ` 前缀，选中某个序号只看该账号的行，null = 全部
+const detailAccountFilter = ref<number | null>(null)
 const fileBuffer = createTerminalLineBuffer()
 const fileRevision = ref(0)
 const fileExpanded = ref(false)
+const fileAccountFilter = ref<number | null>(null)
 
 // 渲染窗口封顶：默认只渲染最后 5000 行，避免超大日志把 DOM 撑爆
 const RENDER_WINDOW_CHUNKS = 50
@@ -168,25 +172,45 @@ const MAX_RENDERED_LINES = RENDER_WINDOW_CHUNKS * TERMINAL_RENDER_CHUNK_SIZE
 
 // 日志详情与日志文件预览共用同一套「分块 + 窗口封顶」派生逻辑。
 // 行缓冲是普通对象，靠 revision 计数接进 Vue 的响应式。
-function createTerminalView(buffer: TerminalLineBuffer, revision: Ref<number>, expanded: Ref<boolean>) {
+function createTerminalView(
+  buffer: TerminalLineBuffer,
+  revision: Ref<number>,
+  expanded: Ref<boolean>,
+  accountFilter: Ref<number | null>,
+) {
   const renderWindow = computed(() => expanded.value ? 0 : RENDER_WINDOW_CHUNKS)
+  // 出现过的账号序号；没有新序号时缓冲区返回同一个数组，不会白白触发过滤条重渲染
+  const accountTags = computed(() => {
+    void revision.value
+    return buffer.accountTags()
+  })
+  // 实际生效的过滤，口径与任务页 LogViewer.vue 一致：序号少于 2 个（过滤条不显示）或选中的序号不在了，
+  // 就按「全部」显示，免得过滤条藏起来了正文却还被过滤、用户没法切回去
+  const activeAccountFilter = computed(() => {
+    const tag = accountFilter.value
+    if (tag === null || accountTags.value.length < 2 || !accountTags.value.includes(tag)) return null
+    return tag
+  })
   return {
+    accountTags,
+    activeAccountFilter,
     hasContent: computed(() => {
       void revision.value
       return !buffer.isEmpty
     }),
     chunks: computed(() => {
       void revision.value
-      return buffer.visibleChunks(renderWindow.value)
+      return buffer.visibleChunks(renderWindow.value, activeAccountFilter.value)
     }),
     omittedLines: computed(() => {
       void revision.value
-      return buffer.omittedLineCount(renderWindow.value)
+      return buffer.omittedLineCount(renderWindow.value, activeAccountFilter.value)
     }),
     pendingHtml: computed(() => {
       void revision.value
-      return buffer.pendingLineHtml()
+      return buffer.pendingLineHtml(activeAccountFilter.value)
     }),
+    // 行数、字节数是完整日志的，不跟账号过滤走（复制 / 下载同理）
     lineCount: computed(() => {
       void revision.value
       return buffer.displayLineCount
@@ -203,25 +227,33 @@ function createTerminalView(buffer: TerminalLineBuffer, revision: Ref<number>, e
 }
 
 const {
+  accountTags: detailAccountTags,
   hasContent: detailHasContent,
   chunks: detailChunks,
   omittedLines: detailOmittedLines,
   pendingHtml: detailPendingHtml,
   lineCount: detailLineCount,
   byteLabel: detailByteLabel,
-} = createTerminalView(detailBuffer, detailRevision, detailExpanded)
+} = createTerminalView(detailBuffer, detailRevision, detailExpanded, detailAccountFilter)
 
 const {
+  accountTags: fileAccountTags,
   hasContent: fileHasContent,
   chunks: fileChunks,
   omittedLines: fileOmittedLines,
   pendingHtml: filePendingHtml,
-} = createTerminalView(fileBuffer, fileRevision, fileExpanded)
+} = createTerminalView(fileBuffer, fileRevision, fileExpanded, fileAccountFilter)
 
 function resetDetailBuffer() {
   detailBuffer.reset()
   detailExpanded.value = false
   detailRevision.value++
+}
+
+function selectDetailAccount(tag: number | null) {
+  detailAccountFilter.value = tag
+  // 换过滤后正文整个换了一份，跟随中就贴到最新，暂停或已结束时由 useLogAutoFollow 自己判定不动
+  detailFollow.onContentChange()
 }
 
 function expandDetailWindow() {
@@ -440,6 +472,9 @@ async function viewDetail(log: any) {
   logFontSize.value = readListPreference('log_font_size')
   detailLog.value = log
   resetDetailBuffer()
+  // 只在「打开」这一步复位成「全部」，不能放进 resetDetailBuffer：
+  // 已结束的日志在正文到达时还会再调它一次，会把用户加载期间的选择冲掉
+  detailAccountFilter.value = null
   detailVisible.value = true
   closeLogSSE()
 
@@ -856,6 +891,7 @@ async function viewLogFile(file: any) {
     const res = await taskApi.logFileContent(currentTaskId.value, file.filename, file.path)
     fileBuffer.reset()
     fileExpanded.value = false
+    fileAccountFilter.value = null
     fileBuffer.append(res.content || '(空文件)')
     fileRevision.value++
     fileContentName.value = file.filename
@@ -865,8 +901,8 @@ async function viewLogFile(file: any) {
     // 关着什么都不做，保持原样（弹窗不销毁，沿用上一次的滚动位置）。
     if (readListPreference('log_open_at_bottom')) {
       void nextTick(() => {
-        const body = fileContentRef.value?.parentElement
-        if (body) body.scrollTop = body.scrollHeight
+        const el = fileContentRef.value
+        if (el) el.scrollTop = el.scrollHeight
       })
     }
   } catch (err) {
@@ -1345,6 +1381,7 @@ onBeforeUnmount(() => {
       </template>
 
       <div class="detail-body">
+        <DdAccountFilter :tags="detailAccountTags" :model-value="detailAccountFilter" @update:model-value="selectDetailAccount" />
         <div ref="logContentRef" class="detail-log dd-log-surface" :class="logFontSizeClass">
           <template v-if="detailHasContent">
             <button
@@ -1525,6 +1562,8 @@ onBeforeUnmount(() => {
       :fullscreen="dialogFullscreen"
       class="log-file-content-dialog"
     >
+      <!-- 放在正文外面：滚动的是正文自己，过滤条一直可见 -->
+      <DdAccountFilter v-model="fileAccountFilter" :tags="fileAccountTags" />
       <div ref="fileContentRef" class="detail-log dd-log-surface" :class="logFontSizeClass">
         <template v-if="fileHasContent">
           <button
