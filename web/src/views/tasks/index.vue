@@ -2492,6 +2492,7 @@ async function handleImport(event: Event) {
     <BatchNotifyDialog
       v-model:visible="batchNotifyVisible"
       :task-ids="selectedIds"
+      :notification-channels="notificationChannels"
       @success="handleBatchNotifySuccess"
     />
 

@@ -204,7 +204,7 @@ func TestMutationServerAddsWriteToolsWithAnnotations(t *testing.T) {
 		"update_task", "delete_script", "rename_script", "move_script", "copy_script", "batch_delete_scripts",
 		"run_code", "rollback_script", "update_subscription", "delete_subscription", "batch_env_action",
 		"import_envs", "create_backup",
-		// #149：覆盖已有的通知开关设置
+		// #149、#209：覆盖已有的通知开关与通知渠道设置
 		"batch_set_task_notify",
 	} {
 		if hint := tools[name].Annotations.DestructiveHint; hint == nil || !*hint {
@@ -721,7 +721,7 @@ func TestBatchTaskActionValidatesAndForwards(t *testing.T) {
 }
 
 // batch_set_task_notify（#149）：参数不合法时不触达面板；ids 转成接口的 task_ids，
-// 只发送传了的开关（false 也要原样发出），all 为 true 时不带 task_ids；面板回 404 时工具报错。
+// 只发送传了的项（开关的 false、渠道的 0 也要原样发出），all 为 true 时不带 task_ids；面板回 404 时工具报错。
 func TestBatchSetTaskNotifyValidatesAndForwards(t *testing.T) {
 	fake := &fakeDispatcher{respond: func(call recordedCall) (int, any, error) {
 		body, _ := call.body.(map[string]any)
@@ -733,12 +733,13 @@ func TestBatchSetTaskNotifyValidatesAndForwards(t *testing.T) {
 	session := connectTestClient(t, fake, true)
 
 	for _, args := range []map[string]any{
-		{"ids": []int{1, 2}},                                 // 一个开关都没传
-		{"all": true},                                        // all 也要至少传一个开关
+		{"ids": []int{1, 2}},                                 // 一项都没传
+		{"all": true},                                        // all 也要至少传一项
 		{"notify_on_failure": true},                          // 没有 ids 也没有 all
 		{"ids": []int{}, "notify_on_failure": true},          // ids 为空
 		{"ids": []int{0}, "notify_on_failure": true},         // 非法 ID
 		{"ids": make([]int, 101), "notify_on_failure": true}, // 超过 100 个
+		{"ids": []int{1}, "notification_channel_id": -1},     // 渠道 ID 为负数
 	} {
 		if result, text := callTool(t, session, "batch_set_task_notify", args); !result.IsError {
 			t.Errorf("非法参数 %v 应当报错，实际 %s", args, text)
@@ -771,6 +772,20 @@ func TestBatchSetTaskNotifyValidatesAndForwards(t *testing.T) {
 	}
 	if got := fake.recorded()[1].body; !reflect.DeepEqual(got, map[string]any{"all": true, "notify_on_success": true}) {
 		t.Fatalf("all 为 true 时请求体应当只有 all 与开关，实际 %#v", got)
+	}
+
+	// 只传渠道也算有效修改；0 是取消绑定，不能被当成「没传」丢掉。
+	for _, channelID := range []int64{5, 0} {
+		if result, text := callTool(t, session, "batch_set_task_notify", map[string]any{
+			"ids": []int{1}, "notification_channel_id": channelID,
+		}); result.IsError {
+			t.Fatalf("只传渠道 %d 不应失败: %s", channelID, text)
+		}
+		calls := fake.recorded()
+		want := map[string]any{"task_ids": []int64{1}, "notification_channel_id": channelID}
+		if got := calls[len(calls)-1].body; !reflect.DeepEqual(got, want) {
+			t.Fatalf("只传渠道 %d 时请求体应当原样带上渠道，实际 %#v", channelID, got)
+		}
 	}
 
 	// 一个都没命中时面板回 404，工具必须报错，不能把失败当成功转述。

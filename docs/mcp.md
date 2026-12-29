@@ -202,7 +202,7 @@ ddp mcp --app-key <app_key> --app-secret <app_secret> [--url http://127.0.0.1:57
 | `run_task` / `stop_task` | 运行 / 停止任务 |
 | `set_task_enabled` | 启用或禁用任务 |
 | `batch_task_action` ⚠️ | 批量 enable / disable / run / stop / pin / unpin / delete（delete 不删脚本文件） |
-| `batch_set_task_notify` ⚠️ | 批量打开 / 关闭失败、成功、终止通知，只改传入的开关、不改通知渠道；`ids` 指定任务，或 `all: true` 改全部任务；已在排队的那一次执行仍用旧设置 |
+| `batch_set_task_notify` ⚠️ | 批量打开 / 关闭失败、成功、终止通知，或用 `notification_channel_id` 更换绑定的通知渠道（`0` 取消绑定、改发「默认推送」渠道；渠道 ID 可从 `get_task` 返回的同名字段得知），只改传入的项；`ids` 指定任务，或 `all: true` 改全部任务；已在排队的那一次执行仍用旧设置 |
 | `create_env` / `update_env` ⚠️ / `delete_env` ⚠️ | 新建、修改、删除环境变量 |
 | `batch_env_action` ⚠️ | 批量 enable / disable / delete 环境变量 |
 | `import_envs` ⚠️ | 批量导入：`merge`（默认）覆盖「名称 + 备注」相同的变量、其余新增；`merge_value` 把「名称 + 值」相同的视为同一条、更新其备注（给了才写）/ 分组 / 启用状态，其余新增；`replace` 先删除全部现有变量再导入。导入前先校验变量名，并拒绝遮蔽后的值。条目可带 `important`：`merge` 只会把已有变量标为重要、不会取消标记；`replace` 会连重要变量一起删除 |

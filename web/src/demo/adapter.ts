@@ -1536,14 +1536,19 @@ route('PUT', '/tasks/batch/add-labels', (ctx) => {
   return { message: `已为 ${count} 个任务添加标签`, success_count: count }
 })
 
-// 批量改通知开关（issue #149），口径同服务端 BatchSetNotify：只改传了的开关（false 也算传了），
-// all=true 时忽略 task_ids、改全部任务。先判开关再判范围，两条 400 与没命中的 404 文案逐字抄服务端；
+// 批量改通知开关（issue #149）与绑定的通知渠道（issue #209），口径同服务端 BatchSetNotify：只改传了的项（false 也算传了），
+// 渠道传 0 / null 是取消绑定；all=true 时忽略 task_ids、改全部任务。
+// 判断顺序是渠道存在 → 至少一项 → 范围，三条 400 与没命中的 404 文案逐字抄服务端；
 // 计数是命中的任务数（值本来就一样的也算），与服务端 RowsAffected 的口径一致。只认 task_ids，服务端不认 ids。
 route('PUT', '/tasks/batch/notify', (ctx) => {
   const body = bodyObject(ctx)
   const keys = (['notify_on_failure', 'notify_on_success', 'notify_on_abort'] as const)
     .filter((key) => typeof body[key] === 'boolean')
-  if (keys.length === 0) return badRequest('请至少设置一项通知开关')
+  // 用 undefined 判「没传」：null 是有效取值（取消绑定），不能和没传混为一谈
+  const rawChannel = body['notification_channel_id']
+  const channelId = Number(rawChannel) > 0 ? Number(rawChannel) : null
+  if (channelId !== null && !db().channels.some((channel) => channel.id === channelId)) return badRequest('通知渠道不存在')
+  if (keys.length === 0 && rawChannel === undefined) return badRequest('请至少设置一项通知开关或通知渠道')
   const all = body['all'] === true
   const ids = idList(ctx, 'task_ids')
   if (!all && ids.length === 0) return badRequest('请先选择任务')
@@ -1551,6 +1556,7 @@ route('PUT', '/tasks/batch/notify', (ctx) => {
   for (const task of db().tasks) {
     if (!all && !ids.includes(task.id)) continue
     for (const key of keys) task[key] = body[key]
+    if (rawChannel !== undefined) task.notification_channel_id = channelId
     task.updated_at = nowIso()
     count++
   }

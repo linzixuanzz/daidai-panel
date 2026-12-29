@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"encoding/json"
 	"fmt"
 
 	"daidai-panel/config"
@@ -221,16 +222,16 @@ func (h *TaskHandler) BatchRun(c *gin.Context) {
 	response.Success(c, gin.H{"message": fmt.Sprintf("已启动 %d 个任务", count), "count": count})
 }
 
-// BatchSetNotify 批量改任务的三个通知开关（issue #149）。
-// 只动 notify_on_failure / notify_on_success / notify_on_abort 三列，传了哪项改哪项；
-// 通知渠道不在这里改，各任务原来绑定的渠道照旧生效。
+// BatchSetNotify 批量改任务的三个通知开关（issue #149）与绑定的通知渠道（issue #209）。
+// 只动 notify_on_failure / notify_on_success / notify_on_abort / notification_channel_id 四列，传了哪项改哪项；
+// 不带 notification_channel_id 时各任务原来绑定的渠道照旧生效，传 0 或 null 是取消绑定、改走「默认推送」渠道。
 // all=true 时忽略 task_ids、改全部任务：网页任务列表只能勾当前页，拿不到全部任务的 id。
 //
 // 刻意单开一个接口，不往 PUT /tasks/batch 里加 action：那个接口对不认识的 action 什么都不做、照样回 200 并计数，
 // 新客户端连老面板时会把「什么都没改」当成功展示。这里老面板没有路由，客户端拿到的是 404。
 //
 // 不用通知调度器：定时触发与手动运行都会现读任务（scheduler_v2.go 的 AddJob 回调与 RunNow），
-// 只有已经入队的那一次仍用入队时的快照，下一次执行就用上新开关，和单个 PUT /tasks/:id 一致。
+// 只有已经入队的那一次仍用入队时的快照，下一次执行就用上新设置，和单个 PUT /tasks/:id 一致。
 func (h *TaskHandler) BatchSetNotify(c *gin.Context) {
 	var req struct {
 		TaskIDs         []uint `json:"task_ids"`
@@ -238,6 +239,10 @@ func (h *TaskHandler) BatchSetNotify(c *gin.Context) {
 		NotifyOnFailure *bool  `json:"notify_on_failure"`
 		NotifyOnSuccess *bool  `json:"notify_on_success"`
 		NotifyOnAbort   *bool  `json:"notify_on_abort"`
+
+		// 用 RawMessage 而不是 *uint：*uint 分不清「没传」（不修改）和「传了 null」（取消绑定），
+		// 而单个 PUT /tasks/:id 里 null 就是取消绑定，两边口径必须一致。
+		NotificationChannelID json.RawMessage `json:"notification_channel_id"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.BadRequest(c, "请求参数错误")
@@ -255,8 +260,28 @@ func (h *TaskHandler) BatchSetNotify(c *gin.Context) {
 	if req.NotifyOnAbort != nil {
 		updates["notify_on_abort"] = *req.NotifyOnAbort
 	}
+	// 没带这个键时 RawMessage 是空的；显式的 null 会保留成 4 个字节的 "null"，两者在这里分得开。
+	if len(req.NotificationChannelID) > 0 {
+		var raw interface{}
+		if err := json.Unmarshal(req.NotificationChannelID, &raw); err != nil {
+			response.BadRequest(c, "请求参数错误")
+			return
+		}
+		// 渠道不存在要在写库之前拦下：连同一起传的开关也不能写，否则会改了一半却报错。
+		channelID, err := normalizeTaskNotificationChannelIDValue(raw)
+		if err != nil {
+			response.BadRequest(c, err.Error())
+			return
+		}
+		if channelID == nil {
+			// map 形式的 Updates 遇到 nil 会写 NULL，即取消绑定。
+			updates["notification_channel_id"] = nil
+		} else {
+			updates["notification_channel_id"] = *channelID
+		}
+	}
 	if len(updates) == 0 {
-		response.BadRequest(c, "请至少设置一项通知开关")
+		response.BadRequest(c, "请至少设置一项通知开关或通知渠道")
 		return
 	}
 
@@ -271,7 +296,7 @@ func (h *TaskHandler) BatchSetNotify(c *gin.Context) {
 		}
 		query = query.Where("id IN ?", req.TaskIDs)
 	}
-	// 只改三列布尔值，不用校验 cron、也不用重建调度，一条 UPDATE 就够，不像 Batch 那样逐个 First。
+	// 只改通知相关的列，不用校验 cron、也不用重建调度，一条 UPDATE 就够，不像 Batch 那样逐个 First。
 	result := query.Updates(updates)
 	if result.Error != nil {
 		response.InternalError(c, "批量设置通知失败")

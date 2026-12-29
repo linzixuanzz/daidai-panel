@@ -11,12 +11,12 @@ import (
 )
 
 // 任务的新建与修改（#139）：对应 POST /tasks、PUT /tasks/:id；
-// 批量设置通知开关（#149）：对应 PUT /tasks/batch/notify。
+// 批量设置通知开关与通知渠道（#149、#209）：对应 PUT /tasks/batch/notify。
 // 运行、停止、启停与 PUT /tasks/batch 那组批量操作仍在 tools_write.go。
 func (t *toolset) registerTaskWriteTools(s *mcp.Server) {
-	// 会覆盖已有的开关设置，按 quality-guidelines「会覆盖已有数据的也算破坏性」标 destructive。
+	// 会覆盖已有的通知设置，按 quality-guidelines「会覆盖已有数据的也算破坏性」标 destructive。
 	addWriteTool(s, "batch_set_task_notify", "批量设置任务通知",
-		"批量打开或关闭任务的失败 / 成功 / 终止通知，只改传入的开关，不改任务绑定的通知渠道（没绑渠道的任务发到「默认推送」渠道）。"+
+		"批量打开或关闭任务的失败 / 成功 / 终止通知，或更换任务绑定的通知渠道，只改传入的项（没绑渠道的任务发到「默认推送」渠道）。"+
 			"用 ids 指定任务，或 all: true 改全部任务（此时忽略 ids）。已经在排队的那一次执行仍用旧设置，下一次执行生效。",
 		writeHints{destructive: true, idempotent: true}, t.batchSetTaskNotify)
 
@@ -171,23 +171,29 @@ func (t *toolset) updateTask(ctx context.Context, in updateTaskInput) (any, erro
 }
 
 type batchSetTaskNotifyInput struct {
-	IDs             []int64 `json:"ids,omitempty" jsonschema:"任务 ID 列表（1 到 100 个），可从 list_tasks 获得；all 为 true 时不用传"`
-	All             bool    `json:"all,omitempty" jsonschema:"true 表示改全部任务（不受任何筛选影响），此时忽略 ids"`
-	NotifyOnFailure *bool   `json:"notify_on_failure,omitempty" jsonschema:"失败时通知：true 打开、false 关闭，不传则不修改"`
-	NotifyOnSuccess *bool   `json:"notify_on_success,omitempty" jsonschema:"成功时通知：true 打开、false 关闭，不传则不修改"`
-	NotifyOnAbort   *bool   `json:"notify_on_abort,omitempty" jsonschema:"被终止时通知：true 打开、false 关闭，不传则不修改"`
+	IDs                   []int64 `json:"ids,omitempty" jsonschema:"任务 ID 列表（1 到 100 个），可从 list_tasks 获得；all 为 true 时不用传"`
+	All                   bool    `json:"all,omitempty" jsonschema:"true 表示改全部任务（不受任何筛选影响），此时忽略 ids"`
+	NotifyOnFailure       *bool   `json:"notify_on_failure,omitempty" jsonschema:"失败时通知：true 打开、false 关闭，不传则不修改"`
+	NotifyOnSuccess       *bool   `json:"notify_on_success,omitempty" jsonschema:"成功时通知：true 打开、false 关闭，不传则不修改"`
+	NotifyOnAbort         *bool   `json:"notify_on_abort,omitempty" jsonschema:"被终止时通知：true 打开、false 关闭，不传则不修改"`
+	NotificationChannelID *int64  `json:"notification_channel_id,omitempty" jsonschema:"改为绑定这个通知渠道，不传则不修改，0 表示取消绑定、改发「默认推送」渠道。渠道 ID 可从已绑定该渠道的任务得知：看 get_task 返回的 notification_channel_id"`
 }
 
-// batchSetTaskNotify 转发到 PUT /tasks/batch/notify（#149）。参数名沿用本包其它批量工具的 ids，
-// 发给面板时换成接口的 task_ids；三个开关用指针，false 也要原样发出去（那是「批量关闭」）。
+// batchSetTaskNotify 转发到 PUT /tasks/batch/notify（#149、#209）。参数名沿用本包其它批量工具的 ids，
+// 发给面板时换成接口的 task_ids；开关与渠道都用指针，false（批量关闭）和 0（取消绑定）也要原样发出去。
 // 面板一个任务都没命中时回 404，call 会把它翻成工具错误，不会当成功转述给 Agent。
 func (t *toolset) batchSetTaskNotify(ctx context.Context, in batchSetTaskNotifyInput) (any, error) {
 	body := map[string]any{}
 	setIfPresent(body, "notify_on_failure", in.NotifyOnFailure)
 	setIfPresent(body, "notify_on_success", in.NotifyOnSuccess)
 	setIfPresent(body, "notify_on_abort", in.NotifyOnAbort)
+	// 面板会把负数当成取消绑定，而这里的负数多半是写错了，直接报错，免得误清掉一批任务的绑定。
+	if in.NotificationChannelID != nil && *in.NotificationChannelID < 0 {
+		return nil, errors.New("notification_channel_id 不能是负数；取消绑定请传 0")
+	}
+	setIfPresent(body, "notification_channel_id", in.NotificationChannelID)
 	if len(body) == 0 {
-		return nil, errors.New("请至少传 notify_on_failure、notify_on_success、notify_on_abort 其中一个")
+		return nil, errors.New("请至少传 notify_on_failure、notify_on_success、notify_on_abort、notification_channel_id 其中一个")
 	}
 	if in.All {
 		body["all"] = true
