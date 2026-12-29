@@ -2156,6 +2156,11 @@ def: SystemConfigDefinition{
   - 只有名字（不含 `@`）且 `smtp_user` **含 `@`** → 信封用 `smtp_user`，头用 `(&mail.Address{Name, Address: smtp_user}).String()`。
   - 其余一律保持旧行为：`smtp_user` 不是邮箱地址（内网中继的登录名 `relay-user`、服务商的 `apikey`）、解析不了又含 `@`（`a@b.c, c@d.e`、`<a@b.c>`）。账号不是邮箱时原来填 `noreply` 这类本地发件人可能发得出去，换成登录名反而会坏，From 头还会变成残缺的 `<relay-user@>`。
   - 换行先由 `headerValue` 换成空格再解析，名字里的换行进不了报文头。
+- **WxPusher 的受理结果分两层判断（v4.1.3，PR #210）**：`checkWxPusherResult` 先看顶层 `code` / `success`，再逐项看 `data[]`。顶层 `code=1000` 时仍可能有 UID / Topic 未受理，只看顶层会误报成功。
+  - 逐项 `code=1000` 只代表已创建发送任务，不代表设备收到；文案写「未受理」，不写「未收到」。
+  - 缺字段、类型对不上、非 JSON 对象一律放行（同 `notifyResultCheck` 的保守口径）；响应读取超过 1 MiB 或读失败则报错，不能把截断的 JSON 当成功。
+  - **顶层失败要带 `msg`**：不同原因的 code 都是 1001，实测 `{"code":1001,"msg":"appToken不正确"}`，不显示 `msg` 用户不知道错在哪。**逐项失败不回显 `status` / `uid` / 原始响应**，那里会带收件人信息，而错误会写进日志与面板。
+  - 部分失败不自动重试：整批重发会让已受理的目标再收一遍。
 
 ### 4. Validation & Error Matrix
 
