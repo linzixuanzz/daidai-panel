@@ -1068,6 +1068,26 @@ const currentChannelFields = computed(() =>
 - `LogFileBrowser.vue` 渲染整份文件（`visibleChunks(0, tag)`），没有 5000 行封顶。
 - 过滤条放在滚动容器外面，正文滚动时才一直可见；`--viewer-border-soft` 只有任务页日志弹窗提供，其它弹窗走回退色。
 
+## Scenario: 仪表盘自动刷新（`views/dashboard/index.vue`，v4.1.5，issue #213）
+
+- 间隔存本机 `dd:dashboard:auto-refresh`（秒），只认 `0 / 5 / 10 / 30 / 60`，没存过、存坏了、读写抛错都按 0（关闭）处理。**默认关闭。**
+- 定时器只看 `autoRefreshTick` 这一个计算值：页面不可见、切走菜单、编辑布局时它是 0，条件一变就重新计时。新增暂停条件往这里加，不要另起定时器。
+- 每轮走 `autoRefreshOnce()`，只带 `loadDashboard(true)` 与 `loadSysInfo(true)`；上一轮没返回就跳过。「需要关注」60 秒、时间轴 5 分钟各有自己的轮询，不要带上。
+  大屏的 30 秒整页刷新也经它取这两份数据，两个定时器撞上时不会重复请求。
+- `silent = true` 只用于自动刷新：失败不弹提示、保留上一次的数据。手动刷新、切 7/30 天必须是非静默。
+  模板里要写 `@click="refreshEverything()"`：写成 `@click="refreshEverything"` 会把 MouseEvent 当成 `silent` 传进去，手动刷新失败就不吭声了。
+- `loadDashboard` 写入前有两道判断，缺一不可：
+  - `seq < dashboardAppliedSeq`：只和「已经成功写入过的」序号比。比「最新发起的」会让较新请求失败时，先发出的成功结果也被丢掉。
+  - `range !== trendRange.value`：7 → 30 → 7 快速切换时，30 天的响应若先到、随后 7 天的请求失败，30 天的数据会一直挂在「7 天」下面。
+- `ExecutionTrendChart` 深度侦听 `stats` 且整图重画，所以 `daily_stats` 内容没变时沿用旧数组引用。换成新数组会每 5 秒重播一次动画、打断悬停。
+- 标签页切回前台补刷一次，只侦听 `isDocumentVisible`；切菜单回来由 `onActivated` 加载，两边都刷就重复了。
+- 实测要点（CDP）：按**请求发出的时刻**判断间隔，不要按固定窗口计次（窗口边界会误报）；竞态用 `Fetch.requestPaused` 扣住响应、按指定顺序放行，同一请求只能放行一次。
+
+## Scenario: 脚本页「复制路径」（v4.1.5，issue #212）
+
+- 复制 `data.key` / `selectedFile` 原样：相对脚本目录的路径（`jd/qd.py`），与「添加任务」生成的 `task <路径>` 同一口径。不加引号、不转义、不带 `task `。
+- 目录树与编辑器两处「更多」菜单共用 `useScriptWorkspaceActions.handleCopyPath`，走 `utils/clipboard` 的 `copyText`（局域网 HTTP 没有 `navigator.clipboard`，不要直接调它）。
+
 ## Scenario: 日志窗口的实时流状态机（`done` / `waitingForLog` / 换代）
 
 > v3.2.8 把「打开排队中的任务只看到上一次运行的日志」「重连退避期间头部闪已完成」一并收口时定的口径。
