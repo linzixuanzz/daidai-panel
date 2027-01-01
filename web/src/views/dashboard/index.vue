@@ -39,12 +39,15 @@ import {
   Monitor,
   DataLine,
   Odometer,
+  Timer,
+  Check,
 } from "@element-plus/icons-vue";
 import DdCountUp from "@/components/ui/DdCountUp.vue";
 import AttentionList from "@/components/AttentionList.vue";
 import TaskHealthPanel from "@/components/TaskHealthPanel.vue";
 import UpcomingCard from "./components/UpcomingCard.vue";
 import { useResponsive } from "@/composables/useResponsive";
+import { usePageActivity } from "@/composables/usePageActivity";
 import { canAdminister, canOperate } from "@/utils/roles";
 import { formatDuration } from "@/utils/duration";
 import { formatRelativeTime } from "@/utils/datetime";
@@ -671,23 +674,44 @@ function setUpcomingRef(el: unknown) {
   upcomingRef.value = (el as InstanceType<typeof UpcomingCard> | null) || null;
 }
 
-const loadDashboard = async () => {
+// 请求序号：发起时递增；已经写入过更新一次的成功结果后，晚到的旧响应直接丢掉，
+// 否则轮询的旧响应会盖掉刚切换的 7/30 天。只和「成功写入过的」比，
+// 这样同一天数下较新的那次请求失败时，先发出的成功结果仍然能用上。
+// 另外响应回来时选中的天数已经变了也丢掉：7 → 30 → 7 快速切换时，30 天的响应若先写入，
+// 随后 7 天的请求又失败，30 天的数据就会一直挂在「7 天」下面。
+let dashboardSeq = 0;
+let dashboardAppliedSeq = 0;
+
+/** silent = 自动刷新用：失败不弹提示，保留上一次的数据 */
+const loadDashboard = async (silent = false) => {
+  const seq = ++dashboardSeq;
+  const range = trendRange.value;
   try {
-    const res = (await systemApi.dashboard(trendRange.value)) as any;
-    dashboardData.value = res.data || {};
+    const res = (await systemApi.dashboard(range)) as any;
+    if (seq < dashboardAppliedSeq || range !== trendRange.value) return;
+    dashboardAppliedSeq = seq;
+    const data = res.data || {};
+    // 趋势图深度侦听 stats 且整图重画，换一个内容相同的新数组也会重播动画、打断悬停，
+    // 所以内容没变就沿用旧数组的引用
+    const oldStats = dashboardData.value.daily_stats;
+    if (oldStats && JSON.stringify(oldStats) === JSON.stringify(data.daily_stats)) {
+      data.daily_stats = oldStats;
+    }
+    dashboardData.value = data;
     refreshTimestamp.value = new Date();
     sampleRunning(Number(dashboardData.value.running_tasks) || 0);
   } catch {
-    ElMessage.error("加载仪表盘数据失败");
+    // 失败提示不看序号：手动刷新失败不能因为后面又发了一次轮询就不吭声
+    if (!silent) ElMessage.error("加载仪表盘数据失败");
   }
 };
 
-const loadSysInfo = async () => {
+const loadSysInfo = async (silent = false) => {
   try {
     const res = (await systemApi.info()) as any;
     sysInfo.value = res.data || {};
   } catch {
-    ElMessage.error("加载系统信息失败");
+    if (!silent) ElMessage.error("加载系统信息失败");
   }
 };
 
@@ -695,14 +719,19 @@ watch(trendRange, () => {
   loadDashboard();
 });
 
-function loadDashboardPage() {
-  loadDashboard();
-  loadSysInfo();
+function loadDashboardPage(silent = false) {
+  if (silent) {
+    // 大屏的 30 秒整页刷新也走这里：和自动刷新共用「上一轮没返回就跳过」，两个定时器撞上时不会重复请求
+    void autoRefreshOnce();
+  } else {
+    loadDashboard();
+    loadSysInfo();
+  }
   void attention.refresh();
 }
 
 // 运行中的任务集合变了（有任务开始或结束）→ 重新拉一次仪表板，执行流与计数随之更新。
-// running store 由外壳轮询（5s / 30s），本页不再自己额外轮询 /system/dashboard。
+// running store 由外壳轮询（5s / 30s），这里只跟着它走；按固定间隔轮询要用户自己打开「自动刷新」。
 // 侦听的是「运行中 task_id 拼成的字符串」，只有集合真的变了才会触发。
 let runningReloadTimer: number | null = null;
 watch(
@@ -766,7 +795,7 @@ watch(trendChartHostRef, () => scheduleTrendChartRender());
 // 大屏模式（design §5 F8）
 // - <html> 挂 dd-screen-mode：本文件末尾的全局样式隐藏侧栏、顶栏与所有操作按钮，字号 ×1.25；
 // - Fullscreen API 可用时进全屏；退出全屏（含浏览器自己处理的 Esc）即退出大屏；
-// - 每 30 秒刷新全部数据；navigator.wakeLock 可用时防止息屏。
+// - 每 30 秒静默刷新全部数据（自动刷新选了 5 / 10 秒时另按所选间隔刷新）；navigator.wakeLock 可用时防止息屏。
 // ============================================================================
 const screenMode = ref(false);
 const clockText = ref("");
@@ -793,8 +822,8 @@ async function requestWakeLock() {
   }
 }
 
-function refreshEverything() {
-  loadDashboardPage();
+function refreshEverything(silent = false) {
+  loadDashboardPage(silent);
   void upcomingRef.value?.refresh();
 }
 
@@ -815,7 +844,7 @@ async function enterScreenMode() {
   tickClock();
   clockTimer = window.setInterval(tickClock, 1000);
   screenRefreshTimer = window.setInterval(() => {
-    if (document.visibilityState === "visible") refreshEverything();
+    if (document.visibilityState === "visible") refreshEverything(true);
   }, 30_000);
   void requestWakeLock();
   triggerScreenResize();
@@ -885,6 +914,69 @@ function handleVisibilityForWakeLock() {
   if (document.visibilityState === "visible" && screenMode.value) void requestWakeLock();
 }
 
+// ============================================================================
+// 自动刷新（#213）：间隔存本机 dd:dashboard:auto-refresh（秒），0 = 关闭，默认关闭
+// ============================================================================
+const AUTO_REFRESH_KEY = "dd:dashboard:auto-refresh";
+const AUTO_REFRESH_OPTIONS = [0, 5, 10, 30, 60];
+const { isPageActive, isViewActive, isDocumentVisible } = usePageActivity();
+
+function readAutoRefresh() {
+  try {
+    const saved = Number(localStorage.getItem(AUTO_REFRESH_KEY));
+    // 没存过（null → 0）或存了别的值，都按关闭处理
+    return AUTO_REFRESH_OPTIONS.includes(saved) ? saved : 0;
+  } catch {
+    return 0;
+  }
+}
+
+const autoRefreshSeconds = ref(readAutoRefresh());
+
+function setAutoRefresh(seconds: number) {
+  autoRefreshSeconds.value = seconds;
+  try {
+    localStorage.setItem(AUTO_REFRESH_KEY, String(seconds));
+  } catch {
+    // 写不进去只影响「刷新网页后还在」，本次照常生效
+  }
+}
+
+// 大屏自带 30 秒整页刷新，只有选得比它更快才另外计时，顶栏也按实际间隔显示
+const fasterThanScreen = computed(() => autoRefreshSeconds.value > 0 && autoRefreshSeconds.value < 30);
+const screenRefreshSeconds = computed(() => (fasterThanScreen.value ? autoRefreshSeconds.value : 30));
+
+// 只带仪表板与系统信息：「需要关注」和时间轴各有自己的轮询
+let autoRefreshing = false;
+async function autoRefreshOnce() {
+  // 上一轮还没返回（网络慢 / 面板卡）就跳过这一轮，不叠加请求
+  if (autoRefreshing) return;
+  autoRefreshing = true;
+  await Promise.all([loadDashboard(true), loadSysInfo(true)]);
+  autoRefreshing = false;
+}
+
+// 这一刻应该用的计时间隔（秒），0 = 不计时：页面不可见、切走菜单、编辑布局时都停
+const autoRefreshTick = computed(() => {
+  if (!isPageActive.value || editing.value) return 0;
+  return screenMode.value && !fasterThanScreen.value ? 0 : autoRefreshSeconds.value;
+});
+let autoRefreshTimer: number | null = null;
+watch(
+  autoRefreshTick,
+  (seconds) => {
+    if (autoRefreshTimer) clearInterval(autoRefreshTimer);
+    autoRefreshTimer = seconds > 0 ? window.setInterval(autoRefreshOnce, seconds * 1000) : null;
+  },
+  { immediate: true },
+);
+
+// 标签页从后台切回来先补刷一次，不用再等满一个间隔。
+// 只侦听标签页可见性：切菜单回来由 onActivated 负责加载，这里再刷就重复了
+watch(isDocumentVisible, (visible) => {
+  if (visible && isViewActive.value && !editing.value && autoRefreshSeconds.value > 0) void autoRefreshOnce();
+});
+
 let lastUpdatedTimer: number | null = null;
 
 onMounted(() => {
@@ -924,6 +1016,7 @@ onBeforeUnmount(() => {
   stopObservingTrendChart();
   if (trendChartTimer) clearTimeout(trendChartTimer);
   if (lastUpdatedTimer) clearInterval(lastUpdatedTimer);
+  if (autoRefreshTimer) clearInterval(autoRefreshTimer);
   if (runningReloadTimer) clearTimeout(runningReloadTimer);
   if (freshTimer) clearTimeout(freshTimer);
   window.removeEventListener("keydown", handleScreenEsc, true);
@@ -938,9 +1031,25 @@ onBeforeUnmount(() => {
     <div class="dash-toolbar dash-hide-in-screen">
       <template v-if="!editing">
         <span class="dash-toolbar__hint">最近更新：{{ updatedHint }}</span>
-        <button class="dash-tool" type="button" title="刷新" @click="refreshEverything">
+        <button class="dash-tool" type="button" title="刷新" @click="refreshEverything()">
           <el-icon :size="14"><Refresh /></el-icon><span>刷新</span>
         </button>
+        <el-dropdown trigger="click">
+          <button class="dash-tool" :class="{ 'is-on': autoRefreshSeconds > 0 }" type="button" title="自动刷新间隔">
+            <el-icon :size="14"><Timer /></el-icon>
+            <span>{{ autoRefreshSeconds > 0 ? `每 ${autoRefreshSeconds} 秒刷新` : "自动刷新" }}</span>
+          </button>
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item v-for="sec in AUTO_REFRESH_OPTIONS" :key="sec" @click="setAutoRefresh(sec)">
+                <span class="dash-auto-option" :class="{ 'is-current': sec === autoRefreshSeconds }">
+                  {{ sec > 0 ? `${sec} 秒` : "关闭" }}
+                  <el-icon v-if="sec === autoRefreshSeconds" class="dash-auto-option__check"><Check /></el-icon>
+                </span>
+              </el-dropdown-item>
+            </el-dropdown-menu>
+          </template>
+        </el-dropdown>
         <button class="dash-tool" type="button" @click="startEditing">
           <el-icon :size="14"><Grid /></el-icon><span>编辑布局</span>
         </button>
@@ -960,12 +1069,12 @@ onBeforeUnmount(() => {
       <div class="dash-screen-bar__status">
         <span class="dash-screen-bar__dot" aria-hidden="true"></span>
         <span class="dash-screen-bar__badge">监控大屏</span>
-        <span class="dash-screen-bar__meta">最近更新：{{ updatedHint }} · 每 30 秒自动刷新</span>
+        <span class="dash-screen-bar__meta">最近更新：{{ updatedHint }} · 每 {{ screenRefreshSeconds }} 秒自动刷新</span>
       </div>
       <div class="dash-screen-bar__clock">
         <span class="dash-clock__time">{{ clockText }}</span>
         <span class="dash-clock__date">{{ clockDate }}</span>
-        <button class="dash-screen-bar__btn" type="button" title="立即刷新" aria-label="立即刷新" @click="refreshEverything">
+        <button class="dash-screen-bar__btn" type="button" title="立即刷新" aria-label="立即刷新" @click="refreshEverything()">
           <el-icon :size="14"><Refresh /></el-icon>
         </button>
         <button
@@ -1372,6 +1481,30 @@ onBeforeUnmount(() => {
     color: var(--dd-accent-ink);
     border-color: var(--dd-accent-ring);
   }
+
+  // 自动刷新开启中
+  &.is-on {
+    color: var(--dd-accent-ink);
+    border-color: var(--dd-accent-ring);
+    background: var(--dd-accent-soft);
+  }
+}
+
+// 自动刷新菜单项：当前项主色 + 右侧打勾
+.dash-auto-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-width: 72px;
+
+  &.is-current {
+    color: var(--dd-accent-ink);
+    font-weight: 600;
+  }
+}
+
+.dash-auto-option__check {
+  margin-right: 0;
 }
 
 // ============ Bento 栅格（原型 12 栏）============
