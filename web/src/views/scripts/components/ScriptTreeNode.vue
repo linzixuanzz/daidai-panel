@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { Delete, Edit, FolderRemove, MoreFilled } from '@element-plus/icons-vue'
+import { CopyDocument, Delete, Edit, FolderRemove, MoreFilled } from '@element-plus/icons-vue'
 import type { TreeNode } from '../types'
 
 const props = defineProps<{
   data: TreeNode
+  onCopyPath: (path: string) => void | Promise<void>
   onOpenRename: (path: string) => void
   onDelete: (path: string, isDir: boolean) => void | Promise<void>
   onMoveToRoot?: (path: string, isDir: boolean) => void | Promise<void>
@@ -74,6 +75,9 @@ const extLabel = computed(() => {
         </button>
         <template #dropdown>
           <el-dropdown-menu>
+            <el-dropdown-item @click="onCopyPath(data.key)">
+              <el-icon><CopyDocument /></el-icon>复制路径
+            </el-dropdown-item>
             <el-dropdown-item @click="onOpenRename(data.key)">
               <el-icon><Edit /></el-icon>重命名
             </el-dropdown-item>

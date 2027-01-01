@@ -14,6 +14,7 @@ import {
   Check,
   Clock,
   Close,
+  CopyDocument,
   Delete,
   Document,
   Download,
@@ -76,6 +77,7 @@ const props = defineProps<{
   onCancelEdit: () => void | Promise<void>;
   onFormat: () => void | Promise<void>;
   onLoadVersions: () => void | Promise<void>;
+  onCopyPath: (path: string) => void | Promise<void>;
   onOpenRename: () => void;
   onDownload: () => void;
   onDelete: () => void | Promise<void>;
@@ -703,6 +705,9 @@ watch(
                 </el-dropdown-item>
                 <el-dropdown-item @click="onLoadVersions" :disabled="isBinary">
                   <el-icon><Clock /></el-icon>版本历史
+                </el-dropdown-item>
+                <el-dropdown-item @click="onCopyPath(selectedFile)">
+                  <el-icon><CopyDocument /></el-icon>复制路径
                 </el-dropdown-item>
                 <el-dropdown-item @click="onOpenRename">
                   <el-icon><Edit /></el-icon>重命名

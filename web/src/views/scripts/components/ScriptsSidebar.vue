@@ -43,6 +43,7 @@ const props = defineProps<{
   onRefresh: () => void | Promise<void>
   onNodeClick: (data: TreeNode) => void | Promise<void>
   onNodeDrop: (draggingNode: any, dropNode: any, dropType: string) => void | Promise<void>
+  onCopyPath: (path: string) => void | Promise<void>
   onOpenRename: (path: string) => void
   onDelete: (path: string, isDir: boolean) => void | Promise<void>
   onMoveToRoot?: (path: string, isDir: boolean) => void | Promise<void>
@@ -546,6 +547,7 @@ watch(sidebarHidden, async (hidden, wasHidden) => {
           <ScriptTreeNode
             :data="data"
             :lazy-pending="isLazyPending(data)"
+            :on-copy-path="onCopyPath"
             :on-open-rename="onOpenRename"
             :on-delete="onDelete"
             :on-move-to-root="onMoveToRoot"

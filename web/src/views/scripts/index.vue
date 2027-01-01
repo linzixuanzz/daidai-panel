@@ -76,6 +76,7 @@ const {
   handleUploadFileChange,
   handleUploadSubmit,
   handleAddToTask,
+  handleCopyPath,
   loadVersions,
   handleRollback,
   handleClearVersions,
@@ -205,6 +206,7 @@ async function handleCancelEdit() {
         :on-load-lazy-dir="loadLazyDirectory"
         :on-node-click="handleNodeClick"
         :on-node-drop="handleNodeDrop"
+        :on-copy-path="handleCopyPath"
         :on-open-rename="openRename"
         :on-delete="handleDelete"
         :on-move-to-root="handleMoveToRoot"
@@ -233,6 +235,7 @@ async function handleCancelEdit() {
         :on-cancel-edit="handleCancelEdit"
         :on-format="handleFormat"
         :on-load-versions="loadVersions"
+        :on-copy-path="handleCopyPath"
         :on-open-rename="openSelectedFileRenameDialog"
         :on-download="handleDownload"
         :on-delete="handleDeleteSelectedFile"

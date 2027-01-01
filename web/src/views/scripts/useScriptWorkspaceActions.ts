@@ -3,6 +3,7 @@ import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { scriptApi } from '@/api/script'
 import { taskApi } from '@/api/task'
+import { copyText } from '@/utils/clipboard'
 import { isTaskRunnableScriptPath, taskCommandMatchesScript } from '@/utils/taskCommandScript'
 import type { ScriptVersionDetail, ScriptVersionRecord } from './types'
 
@@ -388,6 +389,20 @@ export function useScriptWorkspaceActions({
     navigateToTaskWithScript(selectedFile.value)
   }
 
+  /**
+   * 复制脚本路径（#212）：原样复制相对脚本目录的路径，与上面 navigateToTaskWithScript 里 `task ` 后面那段同一口径，
+   * 可以直接粘进任务命令。不加引号、不转义，免得两处生成的路径写法不一样。
+   */
+  async function handleCopyPath(path: string) {
+    if (!path) return
+    try {
+      await copyText(path)
+      ElMessage.success(`已复制：${path}`)
+    } catch {
+      ElMessage.error('复制失败，请手动复制')
+    }
+  }
+
   async function loadVersions() {
     if (!selectedFile.value) return
     versionsLoading.value = true
@@ -579,6 +594,7 @@ export function useScriptWorkspaceActions({
     handleUploadFileChange,
     handleUploadSubmit,
     handleAddToTask,
+    handleCopyPath,
     loadVersions,
     handleRollback,
     handleClearVersions,
